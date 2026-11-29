@@ -22,6 +22,9 @@ start:
 @not128:
         stx is128
 
+        ; --- CPU / accelerator detection ---
+        jsr detect_cpu
+
         ; 1. Pre-gather dynamic system data into variables/buffers
 
         ; --- UID & Username ---
@@ -212,14 +215,234 @@ print_theme:
         jmp print
 
 print_cpu:
-        lda is128
-        bne @c128
+        lda cpu_type
+        beq @plain_c64
+        cmp #1
+        beq @c128_slow
+        cmp #2
+        beq @c128_fast
+        cmp #3
+        beq @u64
+        ; type 4 = Elite-II / C64 Ultimate speed table
+        lda #<s_cpu_u64e
+        ldx #>s_cpu_u64e
+        jsr print
+        jmp @print_mhz
+@u64:   lda #<s_cpu_u64
+        ldx #>s_cpu_u64
+        jsr print
+        jmp @print_mhz
+@c128_fast:
+        lda #<s_cpu128_fast
+        ldx #>s_cpu128_fast
+        jmp print
+@c128_slow:
+        lda #<s_cpu128
+        ldx #>s_cpu128
+        jmp print
+@plain_c64:
         lda #<s_cpu
         ldx #>s_cpu
         jmp print
-@c128:  lda #<s_cpu128
-        ldx #>s_cpu128
+@print_mhz:
+        lda cpu_mhz
+        ldx #0
+        jsr print_dec
+        lda #<s_mhz
+        ldx #>s_mhz
         jmp print
+
+; Determine the CPU family and configured clock without measuring time.
+; cpu_type: 0=C64, 1=C128 slow, 2=C128 fast, 3=U64, 4=U64E/Elite-II.
+detect_cpu:
+        lda is128
+        beq @check_u64
+        lda $d030               ; C128 CLKRATE bit 0: 0=1MHz, 1=2MHz
+        and #$01
+        beq @c128_slow
+        lda #2
+        sta cpu_type
+        lda #2
+        sta cpu_mhz
+        rts
+@c128_slow:
+        lda #1
+        sta cpu_type
+        lda #1
+        sta cpu_mhz
+        rts
+
+@check_u64:
+        lda $df1d               ; UCI identification register
+        cmp #$c9
+        beq @uci_found
+        cmp #$49               ; firmware 3.15+: IRQ-enabled identity
+        bne @plain
+@uci_found:
+        ; UCI presence proves Ultimate-family hardware, not the exact model.
+        ; Query $04/$28 to distinguish the 48MHz U64 from Elite-II/C64U.
+        jsr uci_get_model
+        lda is_u64
+        bne @read_u64_speed
+        ; Older firmware may not return model text. A live $D031 is
+        ; additional evidence of U64-family turbo hardware.
+        lda $d031
+        cmp #$ff
+        beq @plain
+        lda #1
+        sta is_u64
+@read_u64_speed:
+        lda $d031               ; valid only in register-controlled Turbo mode
+        cmp #$ff
+        beq @u64_default
+        and #$0f
+        tax
+        lda is_u64e
+        beq @u64_table
+        lda u64e_speed_table,x
+        sta cpu_mhz
+        lda #4
+        sta cpu_type
+        rts
+@u64_table:
+        lda u64_speed_table,x
+        sta cpu_mhz
+        lda #3
+        sta cpu_type
+        rts
+@u64_default:
+        ; Model known, but turbo register unavailable: report nominal 1MHz.
+        lda #1
+        sta cpu_mhz
+        lda is_u64e
+        beq :+
+        lda #4
+        bne :++
+:       lda #3
+:       sta cpu_type
+        rts
+@plain:
+        lda #0
+        sta cpu_type
+        lda #1
+        sta cpu_mhz
+        rts
+
+; UCI CTRL_CMD_GET_HWINFO: target $04, command $28.
+; Firmware 3.15+ returns the model name as ASCII in the response FIFO.
+; Every wait is bounded so a missing/disabled UCI cannot hang fastfetch.
+uci_get_model:
+        lda #0
+        sta is_u64
+        sta is_u64e
+        ldx #$ff
+@idle_wait:
+        lda $df1c
+        and #$30
+        beq @send
+        dex
+        bne @idle_wait
+        rts
+@send:
+        lda #$04
+        sta $df1d
+        lda #$28
+        sta $df1d
+        lda #$01                ; PUSH_CMD
+        sta $df1c
+
+        ldx #$ff
+@reply_wait:
+        lda $df1c
+        and #$30
+        cmp #$20                ; DATA_LAST
+        beq @read_reply
+        cmp #$30                ; DATA_MORE
+        beq @read_reply
+        dex
+        bne @reply_wait
+        rts
+
+@read_reply:
+        ldy #0
+@read_data:
+        lda $df1c
+        and #$80                ; DATA_AV
+        beq @reply_done
+        lda $df1e
+        cpy #23
+        bcs @read_data          ; drain excess bytes, don't overflow buffer
+        sta model_buf,y
+        iny
+        bne @read_data
+@reply_done:
+        lda #0
+        sta model_buf,y         ; terminate the returned ASCII model name
+        ; Drain the status FIFO too (normally "00,OK").
+@drain_status:
+        lda $df1c
+        and #$40                ; STAT_AV
+        beq @ack
+        lda $df1f
+        jmp @drain_status
+@ack:
+        lda #$02                ; DATA_ACC: release response/status queues
+        sta $df1c
+
+        ; Identify the U64 family from "ULTIMATE 64".
+        ldx #0
+        ldy #0
+@scan_u64:
+        cpx #23
+        bcs @scan_elite_start
+        lda model_buf,x
+        beq @scan_elite_start
+        cmp u64_sig,y
+        beq @u64_match
+        ldy #0
+        cmp u64_sig
+        bne @next_u64
+        iny
+        jmp @next_u64
+@u64_match:
+        iny
+        cpy #11
+        beq @u64_found
+@next_u64:
+        inx
+        jmp @scan_u64
+@u64_found:
+        lda #1
+        sta is_u64
+
+        ; Only the explicit ELITE-II model name selects the 64MHz table.
+@scan_elite_start:
+        ldx #0
+        ldy #0
+@scan_elite:
+        cpx #23
+        bcs @model_done
+        lda model_buf,x
+        beq @model_done
+        cmp elite_sig,y
+        beq @elite_match
+        ldy #0
+        cmp elite_sig
+        bne @next_elite
+        iny
+        jmp @next_elite
+@elite_match:
+        iny
+        cpy #8
+        beq @elite_found
+@next_elite:
+        inx
+        jmp @scan_elite
+@elite_found:
+        lda #1
+        sta is_u64e
+@model_done:
+        rts
 
 print_serial:
         bit TTY_ON
@@ -364,6 +587,16 @@ s_theme_default:.byte "green", 0
 p_theme:      .byte "/etc/theme", 0
 s_cpu:        .byte "CPU: 6510 @ 1.0MHz", 0
 s_cpu128:     .byte "CPU: 8502 @ 1.0MHz", 0
+s_cpu128_fast:.byte "CPU: 8502 @ 2.0MHz (fast)", 0
+s_cpu_u64:    .byte "CPU: U64 @ ", 0
+s_cpu_u64e:   .byte "CPU: U64E @ ", 0
+s_mhz:        .byte "MHz", 0
+u64_sig:      .byte "ULTIMATE 64", 0
+elite_sig:    .byte "ELITE-II", 0
+u64_speed_table:
+        .byte 1,2,3,4,5,6,8,10,12,14,16,20,24,32,40,48
+u64e_speed_table:
+        .byte 1,2,3,4,6,8,10,12,14,16,20,24,32,40,48,64
 s_ser_on:     .byte "Serial: 6551 ACIA", 0
 s_ser_off:    .byte "Serial: no card", 0
 s_mem_prefix: .byte "Memory: ", 0
@@ -375,6 +608,11 @@ s_geo_prefix: .byte "GeoRAM: ", 0
 .segment "BSS"
 uid:         .res 1
 is128:       .res 1
+cpu_type:    .res 1
+cpu_mhz:     .res 1
+is_u64:      .res 1
+is_u64e:     .res 1
+model_buf:   .res 24
 nouser:      .res 1
 hptr:        .res 2
 row_idx:     .res 1
