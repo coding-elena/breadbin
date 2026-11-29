@@ -3,42 +3,54 @@
 ;   screenw P       P: one byte, screen's pid; stdin is the serial line
 ;
 ; Puts the serial line in binary mode (conmode 2: every byte as it comes,
-; a read returns all that is waiting) and shows what arrives on the console
-; through the KERNAL's CHROUT only; nothing is written to screen RAM or
-; colour RAM. The cursor is the KERNAL's own: its position is read from
-; $D3 (column) and $D6 (row) and set with PLOT.
+; a read returns all that is waiting) and draws what arrives straight
+; into screen RAM ($0400) and colour RAM ($D800), 40 x 25. The KERNAL's
+; CHROUT is never called. screen has put the console in conmode 2 (raw
+; keys, no blinking cursor), so nothing else draws there; this draws its
+; own cursor while it waits.
 ;
 ; Two modes (variable "mode"):
-;   0 PETSCII  every byte goes straight to CHROUT (the mode at the start)
-;   1 ANSI     ANSI (VT100) converted to PETSCII, then CHROUT
+;   0 PETSCII  every byte is drawn as CHROUT would (the mode at the start)
+;   1 ANSI     an ANSI (VT100) terminal
 ; PETSCII -> ANSI is detected from the data: ESC [ (an ESC not followed
-; by [ goes to CHROUT as it is).
-; Either way, Ctrl-A p (bytes $01 then 'p' or 'P', from the line) toggles
-; between PETSCII and ANSI. Ctrl-A followed by anything else is dropped
-; and that byte is handled normally. Entering ANSI takes the console's
-; current text colour as the default colour and resets the ANSI
-; attributes; going back to PETSCII restores colour and clears reverse,
-; so each mode starts clean. Neither switch touches the screen or the
-; cursor position.
+; by [ is dropped, as CHROUT does). Ctrl-A p ($01, then 'p' or 'P') from
+; the line toggles between PETSCII and ANSI in either direction; Ctrl-A
+; followed by anything else is dropped and that byte is handled as usual.
+; A switch resets the attributes (colour, reverse, quote and insert
+; mode, scroll region); the screen and the cursor position are kept.
+; Entering ANSI takes the colour in use as its default one and selects
+; the lowercase charset.
+;
+; PETSCII mode (what CHROUT does):
+;   printable $20-$7F and $A0-$FF as screen codes, in the current colour,
+;   reversed after $12; the cursor wraps at column 40 and the screen
+;   scrolls up at the bottom right
+;   CR $0D/$8D: next line, column 0; reverse, quote and insert mode off
+;   $11 $91 $1D $9D cursor down/up/right/left (down and right scroll at
+;   the bottom), $13 home, $93 clear, $14 DEL, $94 INST (insert mode:
+;   the control codes typed next are shown reversed, DEL still works)
+;   $12/$92 reverse on/off, the 16 colour codes, $0E/$8E lowercase /
+;   uppercase charset ($D018), $08/$09 lock / unlock that switch ($0291)
+;   quote mode ($22 toggles it): the control codes are shown reversed
+;   everything else ($07, $0A, F keys, ...) is ignored, as on the C64
+;   Logical lines are kept (typing past column 40 links the next row; CR
+;   skips the whole linked line; DEL at column 0 goes back up). Not done:
+;   INST and DEL do not reach into the linked row below; a scroll never
+;   takes a second row to keep a linked line whole.
 ;
 ; ANSI mode understands:
 ;   BEL BS TAB LF VT FF CR, CAN/SUB (cancel a sequence), DEL = BS
 ;   ESC 7 / 8 (save, restore), D M E (index, reverse index, next line),
 ;   ESC c (reset), ESC ( ) # x (charset: ignored)
-;   CSI A B C D E F G H f d (cursor), J K X (erase),
-;   m (colours), s u, n (5n, 6n: replies on the line),
-;   c (device attributes), ? 25 h/l (cursor)
-;   m: 0 1 7 22 27 30-37 39 40-47 49 90-97 100-107; the rest ignored
-;   Backgrounds: the C64 has one background colour per screen, so a cell
-;   with an ANSI background is drawn as a reversed space/letter in that
-;   colour. A background equal to the screen's ($D021) counts as none.
+;   CSI A B C D E F G H f d (cursor), J K X (erase), L M (lines),
+;   @ P (characters), m (colours), s u, r (scroll region),
+;   n (5n, 6n: replies on the line), c (device attributes),
+;   ? 25 h/l (cursor), ? 7 h/l (wrap)
+;   m: 0 1 7 22 27 30-37 39 90-97; backgrounds (one per screen on the
+;   C64) and the rest are ignored
 ;   bytes $80-$FF as code page 437 (box drawing and blocks -> the nearest
 ;   PETSCII graphics, accented letters -> plain ones)
-; Not done (the KERNAL has no way to): scroll regions, insert/delete of
-; lines and characters (ignored), reverse index at the top row (no scroll).
-; ESC [ 2 J clears with CHROUT $93 (which also homes the cursor).
-; Erasing the last column goes with the cell before it (DEL trick), so
-; the screen never scrolls from an erase.
+; Columns past 40 are clamped to the last one.
 ;
 ; It ends when the line hangs up, on a read error, or when it sees that
 ; screen has gone (checked once per read, with kill signal 0).
@@ -49,26 +61,19 @@
 .include "../../include/breadbin.inc"
 .import argn
 
-.ifndef CHROUT
-CHROUT = $FFD2
-.endif
-.ifndef PLOT
-PLOT   = $FFF0
-.endif
-
-KV_COL   = $D3           ; cursor column 0-39
-KV_ROW   = $D6           ; cursor row 0-24
-KV_QUOTE = $D4           ; quote mode flag
-KV_RVS   = $C7           ; reverse flag
-KV_CSR   = $CC           ; 0: the KERNAL blinks its cursor
-KV_BLINK = $CD           ; blink countdown
-KV_PHASE = $CF           ; 1: cursor cell is shown reversed
-KV_CLR   = $0286         ; current text colour
-
+SCR    = $0400
+COLR   = $D800
+VIC_D018 = $D018         ; bit 1: lowercase charset
+KV_LOCK  = $0291         ; bit 7: charset switching locked ($08)
 BUFSZ  = 64
 
 .segment "ZEROPAGE"
-src:    .res 2
+scr:    .res 2          ; the row being drawn: screen RAM
+colp:   .res 2          ;                       colour RAM
+src:    .res 2          ; scroll: from
+csrc:   .res 2
+dst:    .res 2          ; scroll: to
+cdst:   .res 2
 
 .segment "CODE"
 start:
@@ -87,18 +92,25 @@ start:
         ldy #0
         lda (src),y
         sta ppid
-        lda #0              ; PETSCII to begin with
-        sta mode
-        sta pe
-        sta ca
         lda #2              ; binary: no translation, whole reads
         jsr SYS_CONMODE
-        lda KV_CLR           ; the console's text colour
+        lda $0286           ; the console's text colour
         and #15
         sta defcol
         jsr reset
+        jsr pinit           ; PETSCII to begin with
+        lda #0
+        sta mode
+        sta ca
+        lda $d6             ; carry on below screen's welcome text
+        cmp #25
+        bcc @r
+        lda #24
+@r:     sta row
+        lda #0
+        sta cx
 
-@main:  jsr cur_show
+@main:  jsr cur_draw
         lda #<ibuf
         sta r0
         lda #>ibuf
@@ -130,153 +142,383 @@ start:
         bne @feed
         jmp @main
 @end:   jsr cur_hide
-        jsr plain           ; leave the console as it was
 @bad:   lda #0
         jmp SYS_EXIT
 
 ; ---------------------------------------------------------------------
-; reset: attributes and modes as at the start
+; reset: attributes, modes and margins as at the start
 reset:  lda #$ff
         sta fgidx
-        sta bgidx
         lda #0
         sta bold
         sta rev
+        sta wrap
         sta st
+        sta top
         sta sv_row
         sta sv_cx
+        lda #24
+        sta bot
         lda #1
+        sta awrap
         sta curvis
-        lda #$ff            ; ESC 8 before any ESC 7: these attributes
-        sta sv_fg
-        sta sv_bg
-        lda #0
-        sta sv_bold
-        sta sv_rev
-        ; fall through
-
-; setcol: fgidx, bold, bgidx, rev -> curcol, effrev: what putc draws with
-setcol: lda defcol
-        ldx fgidx
-        bmi @fg
-        txa
-        ora bold
-        tax
-        lda ctab,x
-@fg:    sta curcol
-        lda rev
-        sta effrev
-        ldx bgidx
-        bmi @r
-        lda $d021           ; the screen's own background: no background
-        eor ctab,x
-        and #15
-        beq @r
-        lda ctab,x          ; a background: reversed cells in its colour
+        lda defcol
         sta curcol
-        lda rev
-        eor #$80
-        sta effrev
-@r:     rts
+        sta sv_col
+        rts
 
-; ---------------------------------------------------------------------
-; the KERNAL's cursor, blinking while we wait for the line
-cur_show:
+; rowptr: X = row -> scr, colp.  setrow: the cursor's row
+setrow: ldx row
+rowptr: lda rowlo,x
+        sta scr
+        sta colp
+        lda rowhi,x
+        sta scr+1
+        clc
+        adc #>(COLR - SCR)
+        sta colp+1
+        rts
+
+; cur_draw / cur_hide: our cursor, a reversed cell
+cur_draw:
         lda curvis
         beq @r
-        lda #0
-        sta KV_CSR
+        lda row
+        sta cur_r
+        tax
+        jsr rowptr
+        ldy cx
+        sty cur_c
+        lda (scr),y
+        sta cur_ch
+        eor #$80
+        sta (scr),y
+        lda #1
+        sta cur_on
 @r:     rts
 
-; cur_hide: stop the blink; if the cursor cell is shown reversed, let the
-; KERNAL's IRQ turn it off first (bounded wait)
 cur_hide:
-        lda KV_CSR
-        bne @r              ; not blinking
-        lda KV_PHASE
-        beq @off
-        lda #1
-        sta KV_BLINK         ; the next IRQ toggles the phase
-        ldx #0
-        ldy #16
-@w:     lda KV_PHASE
-        beq @off
-        dex
-        bne @w
-        dey
-        bne @w
-@off:   lda #1
-        sta KV_CSR
+        lda cur_on
+        beq @r
+        ldx cur_r
+        jsr rowptr
+        ldy cur_c
+        lda cur_ch
+        sta (scr),y
+        lda #0
+        sta cur_on
 @r:     rts
 
 ; ---------------------------------------------------------------------
-; output helpers
-; out: A = a PETSCII control code -> CHROUT (quote mode off first)
-out:    pha
-        lda #0
-        sta KV_QUOTE
-        pla
-        jmp CHROUT
+; PETSCII mode: CHROUT's behaviour, drawn straight into screen RAM
 
-; plain: the console's own colour, no reverse
-plain:  lda #0
-        sta KV_RVS
-        lda defcol
-        sta KV_CLR
+; pinit: PETSCII state: no quote, no insert, no pending ESC, no links
+pinit:  lda #0
+        sta quote
+        sta ins
+        sta pe
+        ldx #24
+@l:     sta lnk,x
+        dex
+        bpl @l
         rts
 
-; putc: A = PETSCII character, drawn in the current colours.
-; putx: the same, X = $80 to draw it reversed on top of that
-putc:   ldx #0
-putx:   stx tmp
-        pha
-        lda effrev
-        eor tmp
-        sta KV_RVS
-        lda curcol
-        sta KV_CLR
-        lda #0
-        sta KV_QUOTE
-        pla
-        jsr CHROUT
-        lda #0
-        sta KV_QUOTE
+; pfeed: A = one byte from the line, in PETSCII mode
+pfeed:  ldx pe              ; ESC pending: is it ESC [ ?
+        beq @n
+        ldx #0
+        stx pe
+        cmp #'['
+        bne @n              ; no: the ESC is dropped, this byte is data
+        jsr enter_ansi
+        lda #'['            ; we are inside the CSI
+        jmp esc
+@n:     cmp #$1b
+        bne @c
+        sta pe
         rts
-
-; gotorc: A = row, X = column -> the cursor (PLOT; clamped to 25 x 40)
-gotorc: cmp #25
-        bcc @a
-        lda #24
-@a:     cpx #40
-        bcc @b
-        ldx #39
-@b:     stx tmp
-        tax
-        ldy tmp
-        clc
-        jmp PLOT
-
-; scpet: A = screen code -> A = PETSCII, X = $80 if it is a reversed one
-scpet:  ldx #0
+@c:     cmp #13
+        beq pcr
+        cmp #$8d
+        beq pcr
+        cmp #$20
+        bcc @ctl
         cmp #$80
-        bcc @n
-        and #$7f
-        ldx #$80
-@n:     cmp #$20
-        bcc @lo             ; $00-$1F: + $40
-        cmp #$40
+        bcc @prn
+        cmp #$a0
+        bcs @prn
+@ctl:   ldx quote           ; quote mode: control codes are shown
+        bne prevctl
+        ldx ins             ; insert mode: the same, but DEL works
+        beq @act
+        cmp #$14
+        bne prevctl
+@act:   ldx #npftab-1
+@f:     cmp pftab,x
+        beq @go
+        dex
+        bpl @f
+        ldx #15             ; a colour code?
+@k:     cmp pctab,x
+        beq @col
+        dex
+        bpl @k
+        rts                 ; nothing to do for it
+@col:   stx curcol
+        rts
+@go:    lda pjhi,x          ; rts to the routine
+        pha
+        lda pjlo,x
+        pha
+        rts
+@prn:   cmp #$22            ; a quote toggles quote mode
+        bne @np
+        pha
+        lda quote
+        eor #1
+        sta quote
+        pla
+@np:    jsr pmap
+        jmp ppr
+
+; pcr: CR: reverse, quote and insert off, column 0 of the next logical line
+pcr:    lda #0
+        sta quote
+        sta ins
+        sta rev
+        sta cx
+        jsr pdown
+@l:     ldx row
+        lda lnk,x
+        beq @r
+        jsr pdown
+        jmp @l
+@r:     rts
+
+; prevctl: A = a control code shown as a reversed graphic
+prevctl:
+        cmp #$20
+        bcs @hi
+        ora #$80            ; $00-$1F -> $80-$9F
+        jmp ppr
+@hi:    clc
+        adc #$40            ; $80-$9F -> $C0-$DF
+        jmp ppr
+
+; pmap: A = PETSCII $20-$7F, $A0-$FF -> screen code
+pmap:   cmp #$40
         bcc @r              ; $20-$3F: the same
         cmp #$60
-        bcc @g1             ; $40-$5F: + $80
-        clc
-        adc #$40            ; $60-$7F: + $40
+        bcc @m40            ; $40-$5F: - $40
+        cmp #$80
+        bcc @m20            ; $60-$7F: - $20
+        cmp #$c0
+        bcc @m40            ; $A0-$BF: - $40
+        cmp #$ff
+        bcs @pi
+        sec                 ; $C0-$FE: - $80
+        sbc #$80
         rts
-@g1:    clc
-        adc #$80
+@pi:    lda #$5e            ; $FF: pi
         rts
-@lo:    clc
-        adc #$40
+@m40:   sec
+        sbc #$40
+        rts
+@m20:   sec
+        sbc #$20
 @r:     rts
+
+; ppr: A = a screen code -> the cursor cell (reversed if on), then the
+; cursor moves on: past column 40 it goes to the next row (linked to
+; this one), scrolling at the bottom
+ppr:    ora rev
+        pha
+        jsr setrow
+        ldy cx
+        pla
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+        lda ins             ; it fills the cell INST made
+        beq @ni
+        dec ins
+@ni:    cpy #39
+        bcc @inc
+        lda #0
+        sta cx
+        jsr pdown
+        ldx row
+        lda #1
+        sta lnk,x
+        rts
+@inc:   inc cx
+        rts
+
+; pdown: down a row, the whole screen scrolls up at the bottom
+; (the link flags go up with it)
+pdown:  lda row
+        cmp #24
+        bcc @inc
+        lda #0
+        ldx #24
+        jsr scr_up
+        ldx #0
+@s:     lda lnk+1,x
+        sta lnk,x
+        inx
+        cpx #24
+        bcc @s
+        lda #0
+        sta lnk             ; the row at the top is nobody's continuation
+        sta lnk+24
+        rts
+@inc:   inc row
+        rts
+
+pup:    lda row             ; $91: no scrolling at the top
+        beq @r
+        dec row
+@r:     rts
+
+pright: lda cx              ; $1D: at column 40 the next row
+        cmp #39
+        bcs @w
+        inc cx
+        rts
+@w:     lda #0
+        sta cx
+        jmp pdown
+
+pleft:  lda cx              ; $9D: at column 0 the end of the row above
+        beq @u
+        dec cx
+        rts
+@u:     lda row
+        beq @r
+        dec row
+        lda #39
+        sta cx
+@r:     rts
+
+pclr:   jsr clr_all         ; $93: clear, home
+        jmp home
+
+; pdel: $14: the cell left of the cursor goes, the rest of the row comes
+; left. At column 0 of a linked row: back to the end of the row above,
+; its last cell blanked
+pdel:   lda cx
+        bne @in
+        ldx row
+        beq @r
+        lda lnk,x
+        beq @r
+        lda #0
+        sta lnk,x
+        dec row
+        lda #39
+        sta cx
+        jsr setrow
+        ldy #39
+        bne @e
+@in:    dec cx
+        jsr setrow
+        ldy cx
+@l:     cpy #39
+        bcs @e
+        iny
+        lda (scr),y
+        dey
+        sta (scr),y
+        iny
+        lda (colp),y
+        dey
+        sta (colp),y
+        iny
+        bne @l
+@e:     lda #$20
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+@r:     rts
+
+; pinst: $94: a blank cell at the cursor, the rest of the row moves right
+; (the last cell is lost); insert mode counts the blanks to be filled
+pinst:  jsr setrow
+        ldy #39
+@l:     cpy cx
+        beq @b
+        dey
+        lda (scr),y
+        iny
+        sta (scr),y
+        dey
+        lda (colp),y
+        iny
+        sta (colp),y
+        dey
+        jmp @l
+@b:     lda #$20
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+        inc ins
+        bne @r
+        dec ins
+@r:     rts
+
+prvson: lda #$80            ; $12
+        sta rev
+        rts
+prvsoff:
+        lda #0              ; $92
+        sta rev
+        rts
+
+plower: lda KV_LOCK         ; $0E: lowercase, unless locked
+        bmi @r
+        lda VIC_D018
+        ora #2
+        sta VIC_D018
+@r:     rts
+pupper: lda KV_LOCK         ; $8E: uppercase / graphics, unless locked
+        bmi @r
+        lda VIC_D018
+        and #$fd
+        sta VIC_D018
+@r:     rts
+plock:  lda KV_LOCK         ; $08
+        ora #$80
+        sta KV_LOCK
+        rts
+punlock:
+        lda KV_LOCK         ; $09
+        and #$7f
+        sta KV_LOCK
+        rts
+
+; ---------------------------------------------------------------------
+; the switch between the modes
+
+; switch: Ctrl-A p
+switch: lda mode
+        beq enter_ansi      ; PETSCII -> ANSI
+        lda #0              ; ANSI -> PETSCII
+        sta mode
+        jsr reset           ; the default colour, no reverse
+        jmp pinit
+
+; enter_ansi: PETSCII -> ANSI: the colour in use is the default one
+enter_ansi:
+        lda #1
+        sta mode
+        lda #0
+        sta pe
+        lda curcol
+        sta defcol
+        lda VIC_D018        ; the ANSI tables are for the lowercase charset
+        ora #2
+        sta VIC_D018
+        jmp reset
 
 ; ---------------------------------------------------------------------
 ; feed: A = one byte from the line
@@ -288,78 +530,73 @@ feed:   ldx ca              ; Ctrl-A seen: is this the 'p'?
         beq switch
         cmp #'P'
         beq switch
-@nca:   cmp #1              ; Ctrl-A: wait for the next byte (CHROUT would
-        bne @go             ; ignore $01 anyway)
+@nca:   cmp #1              ; Ctrl-A: look at the next byte
+        bne @go
         sta ca
         rts
 @go:    ldx mode
-        bne ansi
-        ldx pe              ; PETSCII: straight through, but watch for ESC [
-        beq @n
-        ldx #0
-        stx pe
-        cmp #'['
-        bne @fl
-        jsr enter_ansi      ; ESC [ : ANSI, and we are inside the CSI
-        jmp csi_start
-@fl:    pha                 ; not [ : the ESC was data after all
-        lda #$1b
-        jsr CHROUT
-        pla
-@n:     cmp #$1b
-        bne @o
-        sta pe
-        rts
-@o:     jmp CHROUT
+        bne afeed
+        jmp pfeed
 
-; switch: Ctrl-A p, toggle PETSCII / ANSI
-switch: lda mode
-        beq enter_ansi
-        ; ANSI -> PETSCII: leave the console's colour and reverse as it was
-        lda #0
-        sta mode
-        sta pe
-        sta st
-        lda #1
-        sta curvis
-        jmp plain
-
-; enter_ansi: PETSCII -> ANSI; the colour now in use is the default one
-enter_ansi:
-        lda #0
-        sta pe              ; no ESC pending
-        lda #1
-        sta mode
-        lda KV_CLR
-        and #15
-        sta defcol
-        jmp reset           ; attributes cleared, st = 0
-
-ansi:   cmp #$20
+; afeed: A = one byte from the line, in ANSI mode
+afeed:  cmp #$20
         bcs @nc
         jmp ctrl            ; control codes act in any state
 @nc:    ldx st
         bne @state
         cmp #$7f
-        bne @np
-        jmp bs              ; DEL: cursor left
-@np:    cmp #$80
-        bcs @hi
-        tax
-        lda ptab-$20,x
+        ;; beq @r              ; DEL: nothing
+        beq @del
+        jsr map
         jmp putc
-@hi:    tax
-        lda cptab-$80,x
-        jsr scpet
-        jmp putx
+@del:   
+        lda cx
+        beq @r  ; start of line
+        dec cx
+        bpl @r
 @state: cpx #1
         bne @s2
-        jmp do_esc
+        jmp esc
 @s2:    cpx #2
         bne @s3
         jmp csi
 @s3:    lda #0              ; ESC ( x and the like: x is dropped
         sta st
+@r:     rts
+
+; map: A = a byte $20-$FF -> its screen code (lowercase charset)
+map:    cmp #$80
+        bcs @hi
+        cmp #$40
+        bcc @r              ; $20-$3F: the same
+        tax
+        lda asctab-$40,x
+@r:     rts
+@hi:    tax
+        lda cptab-$80,x
+        rts
+
+; putc: A = a screen code -> the cursor, then the cursor moves on
+putc:   eor rev
+        pha
+        lda wrap            ; the last column was written: wrap first
+        beq @nw
+        lda #0
+        sta wrap
+        sta cx
+        jsr index
+@nw:    jsr setrow
+        ldy cx
+        pla
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+        cpy #39
+        bcc @inc
+        lda awrap
+        sta wrap
+        rts
+@inc:   inc cx
         rts
 
 ; ---------------------------------------------------------------------
@@ -376,9 +613,12 @@ ctrl:   cmp #$1b
 @can:   lda #0
         sta st
         rts
-@c2:    cmp #13
+@c2:    ldx #0
+        stx wrap
+        cmp #13
         bne @c3
-        jmp cr
+        stx cx
+        rts
 @c3:    cmp #10
         bcc @c4
         cmp #13
@@ -386,17 +626,19 @@ ctrl:   cmp #$1b
         jmp index           ; LF, VT, FF
 @c4:    cmp #8
         bne @c5
-        jmp bs
+        lda cx
+        beq @r
+        dec cx
+        rts
 @c5:    cmp #9
         bne @c6
-        lda KV_COL
+        lda cx
         ora #7
         cmp #39
         bcs @t
         adc #1
-@t:     tax
-        lda KV_ROW
-        jmp gotorc
+@t:     sta cx
+        rts
 @c6:    cmp #7
         bne @r
         lda #<s_bel         ; BEL: the console beeps
@@ -411,35 +653,22 @@ ctrl:   cmp #$1b
         jmp SYS_WRITE
 @r:     rts
 
-cr:     lda KV_ROW
-        ldx #0
-        jmp gotorc
-
-bs:     ldx KV_COL
-        beq @r
-        dex
-        lda KV_ROW
-        jmp gotorc
-@r:     rts
-
-; index: down a line (the KERNAL scrolls at the bottom)
-index:  lda #$11
-        jmp out
-
-; rindex: up a line (no scrolling down at the top)
-rindex: lda KV_ROW
-        beq @r
-        lda #$91
-        jmp out
-@r:     rts
-
 ; ---------------------------------------------------------------------
 ; ESC x
-do_esc: ldx #0
+esc:    ldx #0
         stx st
+        stx wrap
         cmp #'['
         bne @e1
-        jmp csi_start
+        lda #2
+        sta st
+        stx np
+        stx priv
+        stx par
+        stx par+1
+        stx par+2
+        stx par+3
+        rts
 @e1:    cmp #'7'
         bne @e2
         jmp save
@@ -454,13 +683,13 @@ do_esc: ldx #0
         jmp rindex
 @e5:    cmp #'E'
         bne @e6
-        jsr cr
+        stx cx
         jmp index
 @e6:    cmp #'c'
         bne @e7
         jsr reset
-        lda #$93
-        jmp out
+        jsr clr_all
+        jmp home
 @e7:    cmp #'('
         beq @sk
         cmp #')'
@@ -472,19 +701,6 @@ do_esc: ldx #0
 @r:     rts
 
 ; ---------------------------------------------------------------------
-; csi_start: inside ESC [ with no parameters yet
-csi_start:
-        lda #0
-        sta np
-        sta priv
-        sta par
-        sta par+1
-        sta par+2
-        sta par+3
-        lda #2
-        sta st
-        rts
-
 ; ESC [ ... : parameters, then the final byte
 csi:    cmp #'0'
         bcc @nd
@@ -529,7 +745,11 @@ csi:    cmp #'0'
         dex
         bpl @f
         rts
-@go:    lda jhi,x           ; rts to the routine (no jmp (): its page bug)
+@go:    cmp #'m'            ; moving the cursor ends a pending wrap
+        beq @sgr
+        ldy #0
+        sty wrap
+@sgr:   lda jhi,x           ; rts to the routine (no jmp (): its page bug)
         pha
         lda jlo,x
         pha
@@ -541,7 +761,17 @@ n1:     lda par
         lda #1
 @r:     rts
 
-; dec0: A = a 1-based parameter (0 = 1) -> 0-based
+; tocol / torow: A = a 1-based parameter (0 = 1) -> 0-based, clamped
+tocol:  jsr dec0
+        cmp #40
+        bcc @r
+        lda #39
+@r:     rts
+torow:  jsr dec0
+        cmp #25
+        bcc @r
+        lda #24
+@r:     rts
 dec0:   sec
         sbc #1
         bcs @r
@@ -550,219 +780,274 @@ dec0:   sec
 
 c_up:   jsr n1              ; CSI n A
         sta tmp
-        lda KV_ROW
+        lda row
         sec
         sbc tmp
         bcs @s
         lda #0
-@s:     ldx KV_COL
-        jmp gotorc
+@s:     sta row
+        rts
 c_down: jsr n1              ; CSI n B
         clc
-        adc KV_ROW
+        adc row
+        bcs @c
+        cmp #25
         bcc @s
-        lda #24
-@s:     ldx KV_COL
-        jmp gotorc
+@c:     lda #24
+@s:     sta row
+        rts
 c_right:
         jsr n1              ; CSI n C
         clc
-        adc KV_COL
+        adc cx
+        bcs @c
+        cmp #40
         bcc @s
-        lda #39
-@s:     tax
-        lda KV_ROW
-        jmp gotorc
+@c:     lda #39
+@s:     sta cx
+        rts
 c_left: jsr n1              ; CSI n D
         sta tmp
-        lda KV_COL
+        lda cx
         sec
         sbc tmp
         bcs @s
         lda #0
-@s:     tax
-        lda KV_ROW
-        jmp gotorc
+@s:     sta cx
+        rts
 c_nextl:
-        jsr n1              ; CSI n E
-        clc
-        adc KV_ROW
-        bcc @s
-        lda #24
-@s:     ldx #0
-        jmp gotorc
-c_prevl:
-        jsr n1              ; CSI n F
-        sta tmp
-        lda KV_ROW
-        sec
-        sbc tmp
-        bcs @s
+        jsr c_down          ; CSI n E
         lda #0
-@s:     ldx #0
-        jmp gotorc
+        sta cx
+        rts
+c_prevl:
+        jsr c_up            ; CSI n F
+        lda #0
+        sta cx
+        rts
 c_col:  lda par             ; CSI n G
-        jsr dec0
-        tax
-        lda KV_ROW
-        jmp gotorc
+        jsr tocol
+        sta cx
+        rts
 c_row:  lda par             ; CSI n d
-        jsr dec0
-        ldx KV_COL
-        jmp gotorc
+        jsr torow
+        sta row
+        rts
 c_pos:  lda par             ; CSI row ; col H (and f)
-        jsr dec0
-        pha
+        jsr torow
+        sta row
         lda par+1
-        jsr dec0
-        tax
-        pla
-        jmp gotorc
+        jsr tocol
+        sta cx
+        rts
+home:   lda #0
+        sta row
+        sta cx
+        rts
 
 ; CSI n J: 0 to the end of the screen, 1 from its start, 2 all (and home,
 ; as ANSI.SYS does: BBSes count on it)
-c_ed:   lda KV_ROW
-        sta e_sr
-        lda KV_COL
-        sta e_sc
-        lda par
-        beq @e0
-        cmp #1
-        beq @e1
-@e2:    lda #$93            ; clear screen, cursor home
-        jmp out
-@e0:    lda e_sr
-        ora e_sc
-        beq @e2             ; from the very top: all
-        lda e_sr
-        sta e_row
-        lda e_sc
-        sta e_a
-        lda #39
-        sta e_b
-        jsr blank_span      ; the rest of this line
-        lda #0
-        sta e_a
-        lda e_sr
-        sta e_lr
-@l0:    inc e_lr            ; the rows below
-        lda e_lr
-        cmp #25
-        bcs @back
-        sta e_row
-        jsr blank_span
+c_ed:   lda par
+        bne @e1
+        jsr eol             ; 0: the rest of this line, the rows below
+        ldx row
+@l0:    inx
+        cpx #25
+        bcs @r
+        jsr clr_row
         jmp @l0
-@e1:    lda #0
-        sta e_a
-        lda #39
-        sta e_b
-        lda #0
-        sta e_lr
-@l1:    lda e_lr            ; the rows above
-        cmp e_sr
-        bcs @c1
-        sta e_row
-        jsr blank_span
-        inc e_lr
+@e1:    cmp #1
+        bne @e2
+        jsr bol             ; 1: the rows above, this line up to us
+        ldx row
+@l1:    dex
+        bmi @r
+        jsr clr_row
         jmp @l1
-@c1:    lda e_sr            ; this line up to the cursor
-        sta e_row
-        lda #0
-        sta e_a
-        lda e_sc
-        sta e_b
-        jsr blank_span
-@back:  lda e_sr
-        ldx e_sc
-        jmp gotorc
+@e2:    jsr clr_all
+        jmp home
+@r:     rts
 
 ; CSI n K: 0 to the end of the line, 1 from its start, 2 all of it
-c_el:   lda KV_ROW
-        sta e_sr
-        sta e_row
-        lda KV_COL
-        sta e_sc
-        lda par
-        beq @e0
+c_el:   lda par
+        beq eol
         cmp #1
-        beq @e1
-        lda #0              ; 2: all
-        sta e_a
-        lda #39
-        sta e_b
-        bne @go
-@e0:    lda e_sc
-        sta e_a
-        lda #39
-        sta e_b
-        bne @go
-@e1:    lda #0
-        sta e_a
-        lda e_sc
-        sta e_b
-@go:    jsr blank_span
-        lda e_sr
-        ldx e_sc
-        jmp gotorc
+        beq bol
+        ldx row
+        jmp clr_row
+eol:    lda cx
+        ldx #39
+        jmp span
+bol:    lda #0
+        ldx cx
+        jmp span
 
 ; CSI n X: n characters from the cursor
-c_ech:  lda KV_ROW
-        sta e_sr
-        sta e_row
-        lda KV_COL
-        sta e_sc
-        sta e_a
-        jsr n1
+c_ech:  jsr n1
         clc
-        adc KV_COL
+        adc cx
         bcs @c
         sbc #0              ; carry clear: - 1
         cmp #40
         bcc @s
 @c:     lda #39
-@s:     sta e_b
-        jsr blank_span
-        lda e_sr
-        ldx e_sc
-        jmp gotorc
+@s:     tax
+        lda cx
+        ; fall through
 
-; blank_span: blank columns e_a..e_b of row e_row (the cursor is left
-; wherever; callers put it back). Printing into column 39 would wrap or
-; scroll, so that cell is blanked with DEL: after the spaces up to column
-; 38 the cursor is on 39; DEL there pulls the cell into 38 and leaves 39
-; blank, then column 38 gets its space again. If only column 39 is asked
-; for, it is left alone.
-blank_span:
-        lda e_row
-        ldx e_a
-        jsr gotorc
-        ldx e_b
-        cpx #39
-        bcc @s
-        ldx #38
-@s:     stx e_end
-        lda e_a
-        sta e_c
-@l:     lda e_end
-        cmp e_c
-        bcc @e              ; e_c > e_end: done
-        lda #$20
-        jsr putc
-        inc e_c
-        jmp @l
-@e:     lda e_b
-        cmp #39
-        bcc @r
-        lda e_a
-        cmp #39
-        beq @r
-        lda #$14            ; DEL
-        jsr out
-        lda #$20
-        jsr putc
+; span: blank columns A..X of the cursor's row
+span:   sta tmp
+        stx tmp2
+        jsr setrow
+        ldy tmp
+@l:     cpy tmp2
+        beq @w
+        bcs @r
+@w:     lda #$20
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+        iny
+        bne @l
 @r:     rts
 
-; CSI ? 25 h / l: the cursor
+; clr_row: X = row, blanked.  clr_all: every row
+clr_row:
+        jsr rowptr
+        ldy #39
+@l:     lda #$20
+        sta (scr),y
+        lda curcol
+        sta (colp),y
+        dey
+        bpl @l
+        rts
+clr_all:
+        ldx #24
+@l:     jsr clr_row
+        dex
+        bpl @l
+        rts
+
+; CSI n L / M: insert / delete n lines at the cursor (inside the region)
+c_il:   jsr inreg
+        bcs @r
+        jsr n1
+        sta tmp3
+@l:     lda row
+        ldx bot
+        jsr scr_down
+        dec tmp3
+        bne @l
+        lda #0
+        sta cx
+@r:     rts
+c_dl:   jsr inreg
+        bcs @r
+        jsr n1
+        sta tmp3
+@l:     lda row
+        ldx bot
+        jsr scr_up
+        dec tmp3
+        bne @l
+        lda #0
+        sta cx
+@r:     rts
+; inreg: carry clear if the cursor is inside the scroll region
+inreg:  lda row
+        cmp top
+        bcc @no
+        lda bot
+        cmp row
+        bcc @no
+        clc
+        rts
+@no:    sec
+        rts
+
+; CSI n P / @: delete / insert n characters at the cursor
+c_dch:  jsr n1
+        jsr cnt
+        jsr setrow
+        ldy cx              ; move cx+n.. left by n
+@l:     tya
+        clc
+        adc tmp
+        cmp #40
+        bcs @fill
+        sty tmp2
+        tay
+        lda (scr),y
+        pha
+        lda (colp),y
+        ldy tmp2
+        sta (colp),y
+        pla
+        sta (scr),y
+        iny
+        bne @l
+@fill:  tya                 ; blank the last n
+        ldx #39
+        jmp span
+c_ich:  jsr n1
+        jsr cnt
+        jsr setrow
+        ldy #39             ; move ..39-n right by n
+@l:     tya
+        sec
+        sbc tmp
+        bcc @fill
+        cmp cx
+        bcc @fill
+        sty tmp2
+        tay
+        lda (scr),y
+        pha
+        lda (colp),y
+        ldy tmp2
+        sta (colp),y
+        pla
+        sta (scr),y
+        dey
+        bpl @l
+@fill:  lda cx              ; blank cx .. cx+n-1
+        clc
+        adc tmp
+        sbc #0
+        tax
+        lda cx
+        jmp span
+; cnt: A = n -> tmp = min(n, 40 - cx)
+cnt:    sta tmp
+        lda #40
+        sec
+        sbc cx
+        cmp tmp
+        bcs @r
+        sta tmp
+@r:     rts
+
+; CSI top ; bottom r: the scroll region; the cursor goes home
+c_stbm: lda par
+        jsr torow
+        sta tmp
+        lda par+1
+        bne @b
+        lda #25
+@b:     jsr torow
+        cmp tmp
+        beq @all
+        bcs @ok
+@all:   lda #0
+        sta tmp
+        lda #24
+@ok:    sta bot
+        lda tmp
+        sta top
+        jmp home
+
+; CSI ? n h / l: 25 the cursor, 7 wrapping
 c_set:  lda #1
         .byte $2c           ; bit abs: skip the lda #0
 c_res:  lda #0
@@ -770,8 +1055,12 @@ c_res:  lda #0
         beq @r
         ldx par
         cpx #25
-        bne @r
+        bne @w
         sta curvis
+        rts
+@w:     cpx #7
+        bne @r
+        sta awrap
 @r:     rts
 
 c_save: jmp save
@@ -794,12 +1083,12 @@ c_dsr:  lda par
         lda #'['
         sta rbuf,y
         iny
-        lda KV_ROW
+        lda row
         jsr dec1
         lda #';'
         sta rbuf,y
         iny
-        lda KV_COL
+        lda cx
         jsr dec1
         lda #'R'
         sta rbuf,y
@@ -854,7 +1143,6 @@ c_sgr:  ldx #0
         bne @p1
         lda #$ff            ; 0: everything off
         sta fgidx
-        sta bgidx
         lda #0
         sta bold
         sta rev
@@ -891,47 +1179,37 @@ c_sgr:  ldx #0
         sbc #29             ; carry clear: - 30
         sta fgidx
         jmp @nx
-@p7:    cmp #40
-        bcc @nx
-        cmp #48
-        bcs @p8
-        sbc #39             ; carry clear: - 40
-        sta bgidx
-        jmp @nx
-@p8:    cmp #49
-        bne @p9
-        lda #$ff
-        sta bgidx
-        bne @nx
-@p9:    cmp #90
+@p7:    cmp #90
         bcc @nx
         cmp #98
-        bcs @p10
+        bcs @nx
         sbc #81             ; carry clear: - 90 + 8
         sta fgidx
-        jmp @nx
-@p10:   cmp #100
-        bcc @nx
-        cmp #108
-        bcs @nx
-        sbc #91             ; carry clear: - 100 + 8
-        sta bgidx
 @nx:    ldx tmp3
         inx
         cpx np
-        beq @nl
-        bcs @set
-@nl:    jmp @l
-@set:   jmp setcol          ; the colours from fgidx, bold, bgidx, rev
+        beq @l
+        bcc @l
+        ; the colour from fgidx and bold
+        lda fgidx
+        bmi @def
+        ora bold
+        tax
+        lda ctab,x
+        sta curcol
+        rts
+@def:   lda defcol
+        sta curcol
+        rts
 
 ; ---------------------------------------------------------------------
 ; save / restore: the cursor and its attributes (ESC 7 / 8, CSI s / u)
-save:   lda KV_ROW
+save:   lda row
         sta sv_row
-        lda KV_COL
+        lda cx
         sta sv_cx
-        lda bgidx
-        sta sv_bg
+        lda curcol
+        sta sv_col
         lda fgidx
         sta sv_fg
         lda bold
@@ -940,51 +1218,171 @@ save:   lda KV_ROW
         sta sv_rev
         rts
 restore:
-        lda sv_bg
-        sta bgidx
+        lda sv_row
+        sta row
+        lda sv_cx
+        sta cx
+        lda sv_col
+        sta curcol
         lda sv_fg
         sta fgidx
         lda sv_bold
         sta bold
         lda sv_rev
         sta rev
-        jsr setcol
-        lda sv_row
-        ldx sv_cx
-        jmp gotorc
+        lda #0
+        sta wrap
+        rts
+
+; index: down a line, scrolling the region at its bottom
+index:  lda row
+        cmp bot
+        beq @s
+        cmp #24
+        bcs @r
+        inc row
+@r:     rts
+@s:     lda top
+        ldx bot
+        bne scr_up          ; always (bot > top >= 0)
+
+; rindex: up a line, scrolling the region down at its top
+rindex: lda row
+        cmp top
+        beq @s
+        cmp #0
+        beq @r
+        dec row
+@r:     rts
+@s:     ldx bot
+        jmp scr_down
+
+; scr_up: rows A..X move up one, row X is blanked. The whole screen has
+; a fast path (absolute copies, about 17 ms)
+scr_up: cmp #0
+        bne @sl
+        cpx #24
+        beq @fast
+@sl:    jmp @slow
+@fast:  ldx #39
+@f:     .repeat 24, I
+        lda SCR+40*(I+1),x
+        sta SCR+40*I,x
+        .endrepeat
+        .repeat 24, I
+        lda COLR+40*(I+1),x
+        sta COLR+40*I,x
+        .endrepeat
+        dex
+        bmi @fd
+        jmp @f
+@fd:    ldx #24
+        jmp clr_row
+@slow:  stx tmp2
+        tax
+@l:     cpx tmp2
+        bcs @clr
+        jsr rowptr
+        jsr to_dst
+        inx
+        jsr rowptr
+        jsr copyrow
+        jmp @l
+@clr:   ldx tmp2
+        jmp clr_row
+
+; scr_down: rows A..X move down one, row A is blanked
+scr_down:
+        sta tmp
+@l:     cpx tmp
+        beq @clr
+        bcc @clr
+        jsr rowptr
+        jsr to_dst
+        dex
+        jsr rowptr
+        jsr copyrow
+        jmp @l
+@clr:   ldx tmp
+        jmp clr_row
+
+; to_dst: scr/colp -> dst/cdst.  copyrow: scr/colp's row -> dst/cdst's
+to_dst: lda scr
+        sta dst
+        sta cdst
+        lda scr+1
+        sta dst+1
+        lda colp+1
+        sta cdst+1
+        rts
+copyrow:
+        lda scr
+        sta src
+        sta csrc
+        lda scr+1
+        sta src+1
+        lda colp+1
+        sta csrc+1
+        ldy #39
+@c:     lda (src),y
+        sta (dst),y
+        lda (csrc),y
+        sta (cdst),y
+        dey
+        bpl @c
+        rts
 
 ; ---------------------------------------------------------------------
 .segment "RODATA"
 ; final bytes and their routines
-ftab:   .byte "ABCDEFGHfdJKXhlsunc", "m"
+ftab:   .byte "ABCDEFGHfdJKXLMP@rhlsunc", "m"
 ntab = * - ftab
 ; -1 each: they are reached by rts
-.define JT c_up-1, c_down-1, c_right-1, c_left-1, c_nextl-1, c_prevl-1, c_col-1, c_pos-1, c_pos-1, c_row-1, c_ed-1, c_el-1, c_ech-1, c_set-1, c_res-1, c_save-1, c_rest-1, c_dsr-1, c_da-1, c_sgr-1
+.define JT c_up-1, c_down-1, c_right-1, c_left-1, c_nextl-1, c_prevl-1, c_col-1, c_pos-1, c_pos-1, c_row-1, c_ed-1, c_el-1, c_ech-1, c_il-1, c_dl-1, c_dch-1, c_ich-1, c_stbm-1, c_set-1, c_res-1, c_save-1, c_rest-1, c_dsr-1, c_da-1, c_sgr-1
 jlo:    .lobytes JT
 jhi:    .hibytes JT
 .assert * - jhi = ntab, error, "ftab and the jump table differ"
+
+; PETSCII control codes and their routines (CR and the colours apart)
+;        cursor: down  up    right left  home  clear del   inst
+pftab:  .byte   $11,   $91,  $1d,  $9d,  $13,  $93,  $14,  $94
+;        rvs on, off, lowercase, uppercase, lock, unlock
+        .byte   $12, $92, $0e,       $8e,    $08,  $09
+npftab = * - pftab
+.define PJT pdown-1, pup-1, pright-1, pleft-1, home-1, pclr-1, pdel-1, pinst-1, prvson-1, prvsoff-1, plower-1, pupper-1, plock-1, punlock-1
+pjlo:   .lobytes PJT
+pjhi:   .hibytes PJT
+.assert * - pjhi = npftab, error, "pftab and the jump table differ"
+
+; PETSCII colour codes, indexed by the C64 colour: black white red cyan
+; purple green blue yellow orange brown light red dark grey grey light
+; green light blue light grey
+pctab:  .byte $90, $05, $1c, $9f, $9c, $1e, $1f, $9e
+        .byte $81, $95, $96, $97, $98, $99, $9a, $9b
+
+rowlo:  .repeat 25, I
+        .byte <(SCR+40*I)
+        .endrepeat
+rowhi:  .repeat 25, I
+        .byte >(SCR+40*I)
+        .endrepeat
 
 ; ANSI colours -> C64: black red green yellow blue magenta cyan white,
 ; then the bright ones (bold or 90-97)
 ctab:   .byte 0, 2, 5, 9, 6, 4, 3, 15
         .byte 11, 10, 13, 7, 14, 4, 3, 1
 
-; ASCII $20-$7F -> PETSCII (the lowercase/uppercase charset: a-z are
-; $41-$5A, A-Z are $C1-$DA); \ is the pound sign, ^ the up arrow,
-; _ a low line, | a vertical line, as on the console
-ptab:   .repeat 32, I
-        .byte $20+I         ; space - ?
-        .endrepeat
-        .byte $40           ; @
+; ASCII $40-$7F -> screen codes (lowercase charset): \ is the pound sign,
+; ^ the up arrow, _ a low line, | a vertical line, as on the console
+asctab: .byte $00
         .repeat 26, I
-        .byte $c1+I         ; A-Z
+        .byte $41+I         ; A-Z
         .endrepeat
-        .byte $5b, $5c, $5d, $5e, $a4
-        .byte $27           ; `
+        .byte $1b, $1c, $1d, $1e, $64, $27
         .repeat 26, I
-        .byte $41+I         ; a-z
+        .byte $01+I         ; a-z
         .endrepeat
-        .byte $5b, $dd, $5d, $2d, $20
+        .byte $1b, $5d, $1d, $2d, $20
 
 ; code page 437 $80-$FF -> screen codes
 cptab:  .byte $43,$15,$05,$01,$01,$01,$01,$03  ; 80 Ç ü é â ä à å ç
@@ -1015,34 +1413,37 @@ n:      .res 1
 ip:     .res 1
 ppid:   .res 1
 mode:   .res 1          ; 0 PETSCII, 1 ANSI
-pe:     .res 1          ; PETSCII mode: the last byte was ESC
-ca:     .res 1          ; the last byte was Ctrl-A (any mode)
+ca:     .res 1          ; the last byte was Ctrl-A (either mode)
+pe:     .res 1          ; PETSCII: the last byte was ESC
+quote:  .res 1          ; PETSCII: quote mode (0 or 1)
+ins:    .res 1          ; PETSCII: blanks made by INST, not yet filled
+lnk:    .res 25         ; PETSCII: row is linked to the one above (0/1)
 st:     .res 1          ; 0 text, 1 after ESC, 2 in ESC [, 3 drop one byte
 np:     .res 1          ; index of the parameter being read
 par:    .res 4
 priv:   .res 1
+row:    .res 1
+cx:     .res 1
+wrap:   .res 1          ; the last column was written: wrap before the next
+awrap:  .res 1
+top:    .res 1
+bot:    .res 1
 defcol: .res 1
 curcol: .res 1
 fgidx:  .res 1          ; $ff default, 0-7 normal, 8-15 bright
 bold:   .res 1          ; 0 or 8
 rev:    .res 1          ; 0 or $80
-bgidx:  .res 1          ; $ff default, 0-7 normal, 8-15 bright
-effrev: .res 1          ; what putc draws reversed: rev, flipped under a bg
 curvis: .res 1
+cur_on: .res 1
+cur_r:  .res 1
+cur_c:  .res 1
+cur_ch: .res 1
 sv_row: .res 1
 sv_cx:  .res 1
-sv_bg:  .res 1
+sv_col: .res 1
 sv_fg:  .res 1
 sv_bold: .res 1
 sv_rev: .res 1
-e_sr:   .res 1          ; erasing: the cursor to put back
-e_sc:   .res 1
-e_row:  .res 1          ; blank_span: row, first, last column
-e_a:    .res 1
-e_b:    .res 1
-e_c:    .res 1
-e_end:  .res 1
-e_lr:   .res 1
 tmp:    .res 1
 tmp2:   .res 1
 tmp3:   .res 1
