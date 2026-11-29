@@ -220,26 +220,49 @@ tty_wrhook:
         jmp tty_write
 @r:     rts
 
-; tty_cmhook: first thing in sys_conmode (A = mode): with stdin on the
-; serial line, set its mode and return from the system call
+; tty_cmhook: first thing in sys_conmode (A = mode; with bit 7 set, X =
+; the descriptor whose terminal it is for, else stdin): on the serial
+; line, set its mode and return from the system call. On the console, go
+; on in sys_conmode. A descriptor of bit 7 that is no terminal fails
+; (EBADF, or EINVAL for a file or pipe); stdin on one acts on the console,
+; as it always did.
 tty_cmhook:
         pha
-        lda #0
-        jsr fd_get
-        bcs @no
+        tay                 ; N = bit 7: a descriptor in X
+        bmi @fd
+        lda #0              ; stdin
+        beq @get
+@fd:    txa
+@get:   jsr fd_get
+        bcs @bad            ; A = EBADF
         lda f_type,x
         cmp #FT_TTY
-        bne @no
+        beq @tty
+        cmp #FT_CON
+        beq @no
+        lda #EINVAL         ; a file or a pipe
+@bad:   tax
         pla
+        pha
+        bpl @no             ; stdin: the console
+        pla                 ; drop the mode and sys_conmode's return
+        pla
+        pla
+        txa
+        sec
+        rts
+@tty:   pla
         and #3              ; 0 cooked, 1 raw, 2 binary (tty_mode)
         tay
         pla
         pla
         lda #<tty_mode
         ldx #>tty_mode
-        jsr tcall
+        jsr tcall           ; A = 0, or an error (Z from tcall)
         clc
-        rts
+        beq @r
+        sec
+@r:     rts
 @no:    pla
         rts
 
@@ -650,9 +673,23 @@ hangup: ldx #MAXPROC-1
 ; tty_mode: Y = 0 cooked, 1 raw, 2 binary (conmode with stdin on the serial
 ; line). Binary passes every byte both ways as it is (CTRL-C too, no LF
 ; to CR LF) and a read returns all that is waiting: for a terminal program.
-; In binary mode only the process that set it reads the line (tty_rd).
+; In binary mode only the process that set it reads the line (tty_rd),
+; and only it may change the mode while it lives: anyone else gets EBUSY
+; (screen's line can't be taken from screenw). Returns A = 0 or EBUSY.
 tty_mode:
-        sty t_raw
+        lda t_raw
+        cmp #2
+        bne @set
+        ldx cur
+        lda p_pid,x
+        cmp t_rawpid
+        beq @set            ; the owner itself
+        jsr raw_alive       ; keeps Y; t_raw = 0 if the owner has gone
+        lda t_raw
+        beq @set
+        lda #EBUSY
+        rts
+@set:   sty t_raw
         ldx cur
         lda p_pid,x
         sta t_rawpid

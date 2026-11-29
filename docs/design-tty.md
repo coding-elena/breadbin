@@ -26,7 +26,7 @@ The hooks don't change what the code around them does when there is no card:
 | `tty_chrhook` | `file.s` open of a device | `/dev/ttyS0`, `/dev/tty` |
 | `tty_athook` | `file.s` `sys_isatty` | serial line is a terminal; X = which |
 | `tty_rdhook`, `tty_wrhook` | `file.s` `sys_read`, `sys_write` | `FT_TTY` |
-| `tty_cmhook` | `con.s` `sys_conmode` | stdin on the serial line: its mode |
+| `tty_cmhook` | `con.s` `sys_conmode` | stdin (or, with A bit 7, fd X) on the serial line: its mode |
 | `tty_hold` ×4 | `iec.s` `ie_cmd`, `ie_send`, `iecin`; `blk.s` `fr_recv` | pause the line for the disk |
 
 ## Calling code under the ROM: `tcall`
@@ -108,7 +108,9 @@ Lines are 79 characters at most. Echo needs room in the send ring; when there is
 
 **Raw** (`conmode` with stdin on the serial line): one key per read, no echo.
 
-**Binary** (`conmode` 2, for a terminal program such as `screenw`): `t_raw` = 2. The NMI queues every byte, CTRL-C and CTRL-Z too; a read skips `in_map` and returns all that is in the receive ring (up to 255 bytes; it waits for the first); a write puts the bytes in the send ring as they are, with no `out_byte` translation. Like raw mode it belongs to the process that set it, and while it is set only that process reads the line: `tty_rd` makes any other reader wait as if nothing had come. So `screen` on a line with a login (a terminal, not a modem) gets everything that comes in, and the login, which would otherwise take bytes from the same ring one read at a time and answer each with a new `login:`, sleeps until `screenw` has gone and the line is cooked again (`raw_alive`). Bytes that came while `screen` ran are not replayed to it.
+**Binary** (`conmode` 2, for a terminal program such as `screenw`): `t_raw` = 2. The NMI queues every byte, CTRL-C and CTRL-Z too; a read skips `in_map` and returns all that is in the receive ring (up to 255 bytes; it waits for the first); a write puts the bytes in the send ring as they are, with no `out_byte` translation. Like raw mode it belongs to the process that set it, and while it is set only that process reads the line: `tty_rd` makes any other reader wait as if nothing had come. So `screen` on a line with a login (a terminal, not a modem) gets everything that comes in, and the login, which would otherwise take bytes from the same ring one read at a time and answer each with a new `login:`, sleeps until `screenw` has gone and the line is cooked again (`raw_alive`). Bytes that came while `screen` ran are not replayed to it. While its owner lives, nobody else can change the mode: `tty_mode` returns `EBUSY` (so `ipaddr` can't take the line from `screenw`).
+
+`conmode` normally acts on the terminal of stdin. With bit 7 of A set it acts on that of the descriptor in X, as `ioctl` does on Unix: a program opens `/dev/ttyS0` and sets that line to binary without making it its stdin (`ipaddr`). Programs that pass only a mode (bit 7 clear) behave as before, whatever is in X.
 
 | Typed | Key |
 |---|---|
