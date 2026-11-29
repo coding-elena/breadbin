@@ -54,6 +54,11 @@
 ; which is on the serial terminal: it notices that screen has gone at the
 ; next byte that arrives, and ends then. Use CTRL-A k.
 ;
+; The text colour ($0286) is saved at the start and put back on CTRL-A k
+; (with the reverse flag off), before the closing message. screenw is
+; killed there and cannot restore it itself; after RUN/STOP it does, when
+; it ends.
+;
 ; Hanging up (CTRL-A h, and CTRL-A k before it leaves) on a modem line
 ; hangs the call up while screenw still draws the modem's answers: the
 ; Hayes escape, GUARD jiffies of silence, +++, GUARD jiffies of silence
@@ -77,6 +82,8 @@
 ; bit 6 set = a Hayes modem answered AT at boot (a modem line)
 TTY_ON = $02A7
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
+KV_RVS = $C7            ; KERNAL: reverse flag
+KV_CLR = $0286          ; KERNAL: current text colour
 
 .macro setr0 lbl
         lda #<lbl
@@ -101,7 +108,9 @@ start:
         lda #<s_usage
         ldx #>s_usage
         jmp fail
-@arg:   lda #1
+@arg:   lda KV_CLR          ; the text colour, put back on quit (screenw
+        sta savcol          ; is killed there and cannot do it)
+        lda #1
         jsr argn
         sta devp
         stx devp+1
@@ -222,6 +231,10 @@ start:
         jsr SYS_CONMODE
         lda fd
         jsr SYS_CLOSE
+        lda savcol          ; screenw's colours and reverse are gone with it
+        sta KV_CLR
+        lda #0
+        sta KV_RVS
         lda #<s_bye         ; clears the screen: the console's own idea of
         ldx #>s_bye         ; it is out of date
         jsr print
@@ -292,6 +305,7 @@ s_notty:  .byte "screen: needs the console", 10, 0
 fd:     .res 1
 cpid:   .res 1
 prefix: .res 1
+savcol: .res 1
 key:    .res 1
 devp:   .res 2
 out:    .res 3

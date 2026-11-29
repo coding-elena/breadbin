@@ -101,9 +101,19 @@ atdtoasisbbs.hopto.org:6400
 
   A host that wants DEL (`$7F`) to erase, such as a Linux shell with `stty erase ^?`, sees BS instead: use `stty erase ^H` there (bash's line editor takes both).
 - While it runs the line is in binary mode: every byte passes as it is, both ways, and what arrives is drawn straight into screen RAM by `screenw`, its second process.
-- Understood: cursor movement and positioning, erasing (`J`, `K`, `X`), inserting and deleting lines and characters, the scroll region, save and restore, colours 30-37 and 90-97 with bold as bright, reverse video, wrapping, and the replies to `ESC [ 6 n` (cursor position) and `ESC [ c`, which BBSes use to detect ANSI. Bytes `$80`-`$FF` are code page 437: box drawing and blocks become PETSCII graphics, accented letters plain ones.
-- Not on a C64 screen: background colours (one for the whole screen) and 80 columns (positions past column 40 stay on the last one). Most BBSes ask how wide the screen is: answer 40. A BBS that asks about linefeeds wants yes: a CR alone only returns to the start of the line.
+- Understood: cursor movement and positioning, erasing (`J`, `K`, `X`), inserting and deleting lines and characters, the scroll region, save and restore, foreground colours 30-37 and 90-97 with bold as bright, background colours 40-47 and 100-107, reverse video, wrapping, and the replies to `ESC [ 6 n` (cursor position) and `ESC [ c`, which BBSes use to detect ANSI. Bytes `$80`-`$FF` are code page 437: box drawing and blocks become PETSCII graphics, accented letters plain ones.
+- Background colours: the C64 has one background for the whole screen and one colour a cell, so a character on an ANSI background is drawn reversed in the background's colour (its shape shows in the screen's own background, and its foreground colour is lost), and erasing on a background fills with reversed spaces. A background the same as the screen's counts as none.
+- Not on a C64 screen: 80 columns (positions past column 40 stay on the last one). Most BBSes ask how wide the screen is: answer 40. A BBS that asks about linefeeds wants yes: a CR alone only returns to the start of the line.
 - It runs on the console only. On a modem line no `login` runs there. Without a modem, `init`'s login on `/dev/ttyS0` waits while `screen` runs (the line is `screen`'s alone in binary mode) and answers again after CTRL-A k.
+
+## A WiFi modem's address: ipaddr
+
+`ipaddr` prints the IP address of a WiFi modem on a modem line: it sends `ATI2`, the [Zimodem](https://github.com/bozimmerman/Zimodem) command for the current address, and prints the first line of the answer that is a dotted number (`192.168.1.42`). Other Zimodem-compatible modems answer the same way.
+
+- The modem must be in command mode: during a call `ATI2` would go to the far end. Hang up first (CTRL-A h in `screen`).
+- It puts the line in binary mode while it asks (`conmode` on its descriptor of `/dev/ttyS0`), so the modem's answer isn't echoed back to it, and waits about 4 seconds at most.
+- It fails (exit code 1) on a line that is not a modem line, when the modem answers `ERROR`, when it answers `OK` with no address (not on a WiFi network) and when nothing answers.
+- While `screen` is running the line is `screen`'s alone: `ipaddr` then fails with `ipaddr: /dev/ttyS0: device busy`.
 
 ## On a real C64
 
@@ -168,7 +178,7 @@ Programs write the same bytes as on the console. The serial line translates them
 | | |
 |---|---|
 | `isatty(fd)` | carry clear for both terminals; **X** says which (0 console, 1 serial line) |
-| `conmode` | acts on the terminal of your standard input. Mode 2 on the serial line is binary (no translation either way, CTRL-C is data, a read returns all that is waiting); on the console it is raw without the blinking cursor |
+| `conmode` | acts on the terminal of your standard input, or, with `$80` added to the mode, of the descriptor in X (open `/dev/ttyS0` and set it to binary to talk to a modem). Mode 2 on the serial line is binary (no translation either way, CTRL-C is data, a read returns all that is waiting); on the console it is raw without the blinking cursor |
 | `/dev/tty` | always the terminal you run on |
 | `/dev/ttyS0` | the serial line itself (`ENODEV` without the cartridge) |
 | `O_NONBLOCK` | opened with it, a read with nothing typed (cooked: no whole line yet) returns `EAGAIN` instead of waiting; serial line only |
