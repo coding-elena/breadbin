@@ -806,7 +806,7 @@ class ScreenKeys(unittest.TestCase):
         peer.accept()
         v.wait_shell()
         v.type("screen /dev/ttyS0\n")
-        v.wait_for("Ctrl-A k")
+        v.wait_for("k)quit")
         time.sleep(1)
         m = peer.mark()
         # a b, INST/DEL, CRSR up down right left, RETURN (PETSCII)
@@ -830,11 +830,11 @@ class ScreenWithLogin(unittest.TestCase):
         peer.wait_for("login:")
         v.wait_shell()
         v.type("screen /dev/ttyS0\n")
-        v.wait_for("Ctrl-A k")
+        v.wait_for("k)quit")
         time.sleep(1)
         m = peer.mark()
         peer.send("hello\r")
-        v.wait_for("hello", after="Ctrl-A k")
+        v.wait_for("hello", after="k)quit")
         time.sleep(2)
         self.assertNotIn("login:", peer.text()[m:])   # the login read nothing
         v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
@@ -851,6 +851,52 @@ class ScreenWithLogin(unittest.TestCase):
         peer.wait_for("works", since=m)
 
 
+class ScreenBackgrounds(unittest.TestCase):
+    """ANSI backgrounds (CSI 40-47, 100-107 m) in screenw: the C64 has one
+    background a screen, so such a cell is drawn reversed in the
+    background's colour, and erasing fills with reversed spaces. A
+    background equal to the screen's counts as none; under a background
+    CSI 7 m turns the cell back to plain."""
+
+    CTAB = [0, 2, 5, 9, 6, 4, 3, 15]           # ANSI 0-7 -> C64 colours
+
+    def cells(self, v, row, n):
+        a = 0x0400 + 40 * row
+        c = 0xd800 + 40 * row
+        return (list(v.mem(a, a + n - 1)), [b & 15 for b in v.mem(c, c + n - 1)])
+
+    def test_backgrounds(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrbg"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        time.sleep(1)
+        defcol = v.mem(0x0286, 0x0286)[0] & 15
+        scrbg = v.mem(0xd021, 0xd021)[0] & 15
+        same = self.CTAB.index(scrbg) if scrbg in self.CTAB else None
+        out = ("\x1b[2J\x1b[H\x1b[41mAb\x1b[0mc"         # row 0: red bg, then none
+               "\x1b[2;1H\x1b[42m\x1b[K"                 # row 1: erased in green
+               "\x1b[3;1H\x1b[33;7;44mQ\x1b[49mR"        # row 2: reversed under blue; 49
+               "\x1b[0m\x1b[4;1H\x1b[1;35;101mS")        # row 3: bright red bg wins
+        if same is not None:
+            out += "\x1b[0m\x1b[5;1H\x1b[4%dmZ" % same    # row 4: the screen's own bg
+        peer.send(out + "\x1b[0m\x1b[20;1H")
+        deadline = time.time() + 60
+        while time.time() < deadline and self.cells(v, 0, 3)[0] != [0xc1, 0x82, 0x03]:
+            time.sleep(0.5)
+        time.sleep(2)
+        self.assertEqual(self.cells(v, 0, 3), ([0xc1, 0x82, 0x03], [2, 2, defcol]))
+        self.assertEqual(self.cells(v, 1, 40), ([0xa0] * 40, [5] * 40))
+        self.assertEqual(self.cells(v, 2, 2), ([0x51, 0xd2], [6, 9]))
+        self.assertEqual(self.cells(v, 3, 1), ([0xd3], [10]))
+        if same is not None:
+            self.assertEqual(self.cells(v, 4, 1), ([0x5a], [defcol]))
+
+
 class ScreenHangup(unittest.TestCase):
     """Leaving screen on a modem line hangs up: +++ between two guard
     times, then ATH. (Real tcpser needs the guard times in real seconds,
@@ -865,7 +911,7 @@ class ScreenHangup(unittest.TestCase):
         v.wait_shell()
         self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
         v.type("screen /dev/ttyS0\n")
-        v.wait_for("Ctrl-A k")
+        v.wait_for("k)quit")
         time.sleep(1)
         m = peer.mark()
         v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
@@ -873,6 +919,70 @@ class ScreenHangup(unittest.TestCase):
         end = peer.wait_for("ATH\r", since=m)
         self.assertEqual(peer.text()[m:end], "+++ATH\r")
         v.wait_for("[screen is terminating]")
+
+
+class IpAddr(unittest.TestCase):
+    """ipaddr asks a WiFi modem (Zimodem) for its address with ATI2 and
+    prints the dotted number in the answer; the peer here plays the
+    modem, its answers changed between runs."""
+
+    def test_answers(self):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ipaddr"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        # Zimodem echoes the command, then the address, then OK
+        peer.answers = {b"ATI2\r": b"ATI2\r\r\n192.168.1.42\r\n\r\nOK\r\n"}
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "192.168.1.42")
+        self.assertEqual(peer.text()[m:], "ATI2\r")          # nothing echoed back
+        peer.answers = {b"ATI2\r": b"\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no address (no wifi?)")
+        peer.answers = {b"ATI2\r": b"\r\nERROR\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: the modem said ERROR")
+        peer.answers = {}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no answer from the modem")
+        peer.answers = {b"ATI2\r": b"10.0.0.7\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr | cat"), "10.0.0.7")   # stdout is ours
+        # a process holding the line in binary mode (as screenw does): busy
+        v.type("/test/cmfd hold &\n")
+        v.wait_for("held")
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "ipaddr: /dev/ttyS0: device busy")
+        self.assertEqual(peer.text()[m:], "")                 # nothing sent
+        pid = next(l for l in v.run("ps").splitlines() if l.endswith("cmfd")).split()[0]
+        v.run("kill " + pid)
+        self.assertEqual(v.run("ipaddr"), "10.0.0.7")         # free again
+
+    def test_not_a_modem_line(self):
+        peer = SerialPeer({b"\x1b[5n": b"\x1b[0n"})      # an ANSI terminal
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ipnomodem"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no modem on /dev/ttyS0")
+        time.sleep(1)
+        self.assertNotIn("ATI2", peer.text()[m:])
+
+
+class ConmodeFd(unittest.TestCase):
+    """conmode with $80 in A acts on the terminal of the descriptor in X
+    (tests/progs/cmfd.s): a descriptor that isn't open or isn't a terminal
+    fails, the console works; plain conmode is unchanged (the shell)."""
+
+    def test_errors_and_the_console(self):
+        with Vice(copy_image("cmfd")) as v:
+            v.wait_shell()
+            self.assertEqual(v.run("/test/cmfd").splitlines(),
+                             ["/test/cmfd: fd7: bad file descriptor",
+                              "/test/cmfd: file: invalid argument",
+                              "console ok"])
+            self.assertEqual(v.run("echo still cooked"), "still cooked")
 
 
 class Talk(unittest.TestCase):
