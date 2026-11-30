@@ -69,6 +69,7 @@ CTRL-C and CTRL-Z never reach the receive ring: `tty_nmi` turns them into flags,
 The SwiftLink pulls NMI. `tty_nmihook` reads the ACIA status, which releases the chip's line:
 
 - **Bit 7 set:** `tty_nmi` runs under the ROM and serves the chip until bit 7 reads clear. The NMI input reacts to an edge, so leaving an interrupt pending would block every later NMI, RESTORE included. `tty_nmihook` then returns from the NMI itself.
+- **An NMI inside `tty_nmi`:** the chip can pull the line again as soon as its status has been read, and a 6502 can't mask an NMI. Two passes serving the chip at once would each send a byte (VICE: "data register written although data has not been sent yet"; one byte lost, one maybe sent twice). So only one pass serves it (`t_busy`): a nested NMI only sets `t_again`, and the pass reads the status again and serves once more, also when the note comes just as it ends. Each pass starts from a fresh status read.
 - **Bit 7 clear while a disk hold is on:** a late ACIA NMI (the hold just turned its interrupt off), so it is ignored.
 - **Otherwise:** RESTORE, handled by the original code.
 

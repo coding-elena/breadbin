@@ -58,6 +58,8 @@ tty_on:   .byte 0       ; bit 7: a card was found at boot, bit 6: a modem answer
 tty_st:   .byte 0       ; ACIA status, as the NMI hook read it
 hold_cnt: .byte 0       ; jiffies left of a disk hold (0 = none)
 fg_tty:   .byte 0       ; the terminal sigint_fg / sigtstp_fg act on
+t_busy:   .byte 0       ; tty_nmi is serving the chip (an NMI may come inside)
+t_again:  .byte 0       ; an NMI came meanwhile: its status read let the line go
 
 ; tty_of: X = process slot -> A = its terminal (0 console, 1 serial; Z set
 ; for 0): its stdin's, else its parent's, up to init (the console). Orphans
@@ -541,7 +543,26 @@ tty_end:
 ; status it read (bit 7 set). Serve the chip until it lets go of the line:
 ; the NMI input reacts to an edge, so an interrupt that comes while we are
 ; here would be lost otherwise (and RESTORE with it).
+;
+; An NMI can come in the middle of this (a byte arrives, the transmitter
+; empties: the line goes down again after the status read, and a 6502
+; can't mask an NMI). A second pass then would see TDRE set from its own
+; status read and send a byte, and this one, resuming with its own stale
+; status and tx_tail, would send another: VICE logs "data register written
+; although data has not been sent yet", one byte is lost and one may go
+; twice. So only one pass serves the chip (t_busy). A nested NMI only
+; sets t_again: its status read has let the line go, so this pass reads
+; the status again and serves once more, also when it comes just as the
+; pass ends. Each pass starts from a fresh status read: one that ran
+; between the hook's read and t_busy may have used up what it saw.
 tty_nmi:
+        lda t_busy          ; inside a pass: only note it
+        beq @first
+        sta t_again
+        rts
+@first: inc t_busy
+@fresh: lda ACIA_ST
+        sta tty_st
 @svc:   lda tty_st
         and #$08            ; a byte came in
         beq @tx
@@ -596,11 +617,19 @@ tty_nmi:
         cmp #0
         beq @next
         sta tf_hup
-@next:  lda ACIA_ST
-        sta tty_st
-        bpl @out
-        jmp @svc
-@out:   rts
+@next:  lda ACIA_ST         ; still interrupting
+        bmi @again
+        lda t_again         ; or a nested NMI took the status read meanwhile
+        beq @out
+@again: lda #0
+        sta t_again
+        jmp @fresh
+@out:   lda #0              ; done: from here an NMI serves the chip itself
+        sta t_busy
+        lda t_again         ; one that came just before that: once more
+        beq @end
+        jmp @first
+@end:   rts
 
 ; tty_tick: every jiffy, from the IRQ (via tcall)
 tty_tick:
