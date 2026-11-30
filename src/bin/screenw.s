@@ -538,27 +538,17 @@ prvsoff:
         sta rev
         rts
 
-plower: lda KV_LOCK         ; $0E: lowercase, unless locked
-        bmi @r
-        lda VIC_D018
+plower: lda VIC_D018         ; $0E: lowercase
         ora #2
         sta VIC_D018
 @r:     rts
-pupper: lda KV_LOCK         ; $8E: uppercase / graphics, unless locked
-        bmi @r
-        lda VIC_D018
+pupper: lda VIC_D018        ; $8E: uppercase / graphics
         and #$fd
         sta VIC_D018
 @r:     rts
-plock:  lda KV_LOCK         ; $08
-        ora #$80
-        sta KV_LOCK
-        rts
-punlock:
-        lda KV_LOCK         ; $09
-        and #$7f
-        sta KV_LOCK
-        rts
+
+plock:  rts         ; $08
+punlock:rts         ; $09
 
 ; ---------------------------------------------------------------------
 ; the switch between the modes
