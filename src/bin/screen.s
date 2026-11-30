@@ -1,7 +1,11 @@
-; screen: an ANSI terminal on the serial line
+; screen: an ANSI or PETSCII terminal on the serial line
 ;
-;   screen /dev/ttyS0      connect the console to the device in argv[1];
-;                          any further arguments are ignored
+;   screen /dev/ttyS0      connect the console to the device, as an ANSI
+;                          (ASCII) terminal
+;   screen -p /dev/ttyS0   the same as a PETSCII terminal (C64 BBSes): the
+;                          keys are sent as PETSCII (below) and screenw
+;                          starts in PETSCII mode; any further arguments
+;                          are ignored
 ;
 ; Keys: CTRL-A k quits, CTRL-A h hangs up the modem (and stays connected),
 ; CTRL-A CTRL-A sends a CTRL-A.
@@ -38,6 +42,13 @@
 ;   RUN/STOP         (no code)       the kernel's SIGINT: ends screen
 ;                                    without ending screenw (use CTRL-A k)
 ;
+; With -p the keys are sent as a C64 sends them instead (pkey): letters
+; with PETSCII's case (a-z $41-$5A, A-Z $C1-$DA), RETURN $0D, INST/DEL
+; $14, CRSR $91 $11 $1D $9D, SHIFT CLR $93, F1-F8 $85-$8C, the rest as
+; it is. CLR/HOME is still the CTRL-A prefix. The key mode is fixed for
+; the session: if the line switches screenw to ANSI (ESC [, Ctrl-A p),
+; the keys stay PETSCII.
+;
 ; A console read blocks and only the serial line has O_NONBLOCK, so one
 ; process can't wait for both ends. It is two processes, like talk/talkw:
 ;
@@ -45,6 +56,9 @@
 ;   screenw (stdin = the device, spawned with our pid as argv[1]): puts the
 ;           device in binary mode and draws what arrives straight into
 ;           screen RAM, as an ANSI (VT100) terminal (see screenw.s).
+;
+; screenw draws the help line (the CTRL-A keys and the mode) itself, as
+; soon as it runs: it shows that the terminal is up.
 ;
 ; The console goes into conmode 2 (raw keys, no blinking cursor: screenw
 ; draws its own). Raw and binary modes belong to the process that set
@@ -54,10 +68,12 @@
 ; which is on the serial terminal: it notices that screen has gone at the
 ; next byte that arrives, and ends then. Use CTRL-A k.
 ;
-; The text colour ($0286) is saved at the start and put back on CTRL-A k
-; (with the reverse flag off), before the closing message. screenw is
-; killed there and cannot restore it itself; after RUN/STOP it does, when
-; it ends.
+; The text, border and background colours ($0286, $D020, $D021) and the
+; charset lock ($0291) are saved at the start and put back on CTRL-A k,
+; with the reverse flag off and the lowercase charset (the console's)
+; selected, before the closing message: a PETSCII BBS may have changed
+; them. screenw is killed there and cannot do it itself; after RUN/STOP
+; it does (text colour, reverse, lowercase), when it ends.
 ;
 ; Hanging up (CTRL-A h, and CTRL-A k before it leaves) on a modem line
 ; hangs the call up while screenw still draws the modem's answers: the
@@ -84,6 +100,10 @@ TTY_ON = $02A7
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
 KV_RVS = $C7            ; KERNAL: reverse flag
 KV_CLR = $0286          ; KERNAL: current text colour
+KV_LOCK = $0291         ; KERNAL: bit 7 = charset switching locked
+VIC_D018 = $D018        ; bit 1: lowercase charset
+VIC_BORDER = $D020
+VIC_BG  = $D021
 
 .macro setr0 lbl
         lda #<lbl
@@ -91,6 +111,9 @@ KV_CLR = $0286          ; KERNAL: current text colour
         lda #>lbl
         sta r0+1
 .endmacro
+
+.segment "ZEROPAGE"
+ap:     .res 2          ; argv[1], looked at for -p
 
 .segment "CODE"
 start:
@@ -103,17 +126,50 @@ start:
         ldx #>s_notty
         jmp fail
 @tty:   lda argc
-        cmp #2              ; first argument: the device
-        bcs @arg
-        lda #<s_usage
-        ldx #>s_usage
-        jmp fail
-@arg:   lda KV_CLR          ; the text colour, put back on quit (screenw
-        sta savcol          ; is killed there and cannot do it)
+        cmp #2              ; first argument: -p or the device
+        bcc @use
         lda #1
         jsr argn
         sta devp
         stx devp+1
+        sta ap
+        stx ap+1
+        ldy #0              ; "-p": PETSCII
+        lda (ap),y
+        cmp #'-'
+        bne @arg
+        iny
+        lda (ap),y
+        cmp #'p'
+        bne @use
+        iny
+        lda (ap),y
+        bne @use
+        lda argc            ; then the device
+        cmp #3
+        bcc @use
+        lda #1
+        sta pmode
+        lda #<w_parg        ; screenw starts in PETSCII too
+        sta w_argv+4
+        lda #>w_parg
+        sta w_argv+5
+        lda #2
+        jsr argn
+        sta devp
+        stx devp+1
+        jmp @arg
+@use:   lda #<s_usage
+        ldx #>s_usage
+        jmp fail
+@arg:   lda KV_CLR          ; the colours, put back on quit (screenw
+        sta savcol          ; is killed there and cannot do it)
+        lda VIC_BORDER
+        sta savbd
+        lda VIC_BG
+        sta savbg
+        lda KV_LOCK
+        sta savlock
         jsr SYS_GETPID
         sta w_pid
         lda #<s_welcome     ; the welcome text
@@ -193,8 +249,13 @@ start:
         jsr hangup          ; screenw keeps drawing the modem's answers
         jmp @key
 ; the key bindings (the table at the top): RETURN and the cursor keys are
-; translated, codes $80 and up dropped, everything else sent as it is
-@tr:    cmp #K_RET          ; RETURN (LF on the console) -> CR
+; translated, codes $80 and up dropped, everything else sent as it is;
+; with -p, PETSCII (pkey)
+@tr:    ldx pmode
+        beq @an
+        jsr pkey
+        jmp @snd
+@an:    cmp #K_RET          ; RETURN (LF on the console) -> CR
         bne @n1
         lda #$0d
         bne @snd
@@ -235,6 +296,15 @@ start:
         sta KV_CLR
         lda #0
         sta KV_RVS
+        lda savbd
+        sta VIC_BORDER
+        lda savbg
+        sta VIC_BG
+        lda savlock
+        sta KV_LOCK
+        lda VIC_D018        ; the console's lowercase charset again
+        ora #2
+        sta VIC_D018
         lda #<s_bye         ; clears the screen: the console's own idea of
         ldx #>s_bye         ; it is out of date
         jsr print
@@ -282,23 +352,47 @@ fail:   jsr eprint
         lda #1
         jmp SYS_EXIT
 
+; pkey: A = a raw console key -> the byte a C64 sends for it (screen -p)
+pkey:   ldx #npkey-1
+@l:     cmp pkin,x
+        beq @t
+        dex
+        bpl @l
+        cmp #'A'
+        bcc @r
+        cmp #'Z'+1
+        bcc @up
+        cmp #'a'
+        bcc @r
+        cmp #'z'+1
+        bcs @r
+        and #$df            ; a-z -> $41-$5A
+        rts
+@up:    ora #$80            ; A-Z -> $C1-$DA
+@r:     rts
+@t:     lda pkout,x
+        rts
+
 ; ---------------------------------------------------------------------
 .segment "DATA"
-w_argv: .word w_arg0, w_pid, 0
+w_argv: .word w_arg0, w_pid, 0, 0   ; -p: w_parg in the third
 w_pid:  .byte 0, 0          ; our pid, NUL terminated
 
 .segment "RODATA"
 p_screenw: .byte "/bin/screenw", 0
 w_arg0:   .byte "screenw", 0
+w_parg:   .byte "p", 0
+pkin:     .byte K_RET, K_DEL, K_UP, K_DOWN, K_RIGHT, K_LEFT, K_CLR
+npkey = * - pkin
+pkout:    .byte $0d,   $14,   $91,  $11,    $1d,     $9d,    $93
 ktab:     .byte K_UP, K_DOWN, K_RIGHT, K_LEFT
 ltab:     .byte "ABCD"
 s_welcome: .byte "Welcome to screen.", 10, "Connecting to ", 0
-s_keys:   .byte "...", 10
-          .byte "Ctrl-A: k)quit h)hangup Ctrl-A)Ctrl-A", 10, 10, 0
+s_keys:   .byte "...", 10, 0     ; screenw draws the help line
 s_bye:    .byte 12, "[screen is terminating]", 10, 0
 s_esc:    .byte "+++"
 s_ath:    .byte "ATH", 13
-s_usage:  .byte "usage: screen /dev/ttyS0", 10, 0
+s_usage:  .byte "usage: screen [-p] /dev/ttyS0", 10, 0
 s_notty:  .byte "screen: needs the console", 10, 0
 
 .segment "BSS"
@@ -306,6 +400,10 @@ fd:     .res 1
 cpid:   .res 1
 prefix: .res 1
 savcol: .res 1
+savbd:  .res 1
+savbg:  .res 1
+savlock: .res 1
+pmode:  .res 1          ; 1: -p, PETSCII keys
 key:    .res 1
 devp:   .res 2
 out:    .res 3

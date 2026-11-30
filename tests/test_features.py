@@ -816,6 +816,61 @@ class ScreenKeys(unittest.TestCase):
         self.assertEqual(peer.text()[m:end], "ab\x08\x1b[A\x1b[B\x1b[C\x1b[D\r")
 
 
+class ScreenPetscii(unittest.TestCase):
+    """screen -p: screenw starts in PETSCII mode (bytes drawn as CHROUT
+    would) and the keys go out as a C64 sends them (pkey in screen.s)."""
+
+    def test_petscii_keys_and_display(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrpet"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        m = peer.mark()
+        # a b, shifted A, INST/DEL, CRSR up down right left, SHIFT CLR, RETURN
+        v._cmd("keybuf ab\\xc1\\x14\\x91\\x11\\x1d\\x9d\\x93\\x0d")
+        v._cmd("x", wait=0.25)
+        end = peer.wait_for("\r", since=m)
+        self.assertEqual(peer.text()[m:end], "AB\xc1\x14\x91\x11\x1d\x9d\x93\r")
+        # clear, reverse on, H: PETSCII, not code page 437
+        peer.send("\x93\x12\x48")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x88:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x88)
+
+        def wait_mem(addr, want):
+            deadline = time.time() + 60
+            while time.time() < deadline and list(v.mem(addr, addr + len(want) - 1)) != want:
+                time.sleep(0.5)
+            self.assertEqual(list(v.mem(addr, addr + len(want) - 1)), want)
+
+        # clear forgets the line links: 41 X link row 1 to row 0, then after
+        # a clear CR goes from row 0 to row 1, not past it
+        peer.send("\x92\x93" + "X" * 41 + "\x93\rY")
+        wait_mem(0x0428, [0x19])
+        # quote mode: DEL still deletes; insert mode: DEL is shown reversed
+        peer.send("\x93\"A\x14\rB\x9d\x94\x14\r")   # CR: screenw's cursor off B
+        wait_mem(0x0400, [0x22, 0x20])
+        wait_mem(0x0428, [0x94, 0x02])
+
+    def test_ansi_without_p(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scransi"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertIn("usage: screen [-p] /dev/ttyS0", v.run("screen -x"))
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("ANSI mode")
+
+
 class ScreenWithLogin(unittest.TestCase):
     """screen on a line where init's login also reads (a terminal, not a
     modem): while screenw holds the line in binary mode the login waits,
@@ -939,8 +994,11 @@ class IpAddr(unittest.TestCase):
         m = peer.mark()
         self.assertEqual(v.run("ipaddr"), "192.168.1.42")
         self.assertEqual(peer.text()[m:], "ATI2\r")          # nothing echoed back
+        # a Zimodem off WiFi answers 0.0.0.0: no network, as on Unix
+        peer.answers = {b"ATI2\r": b"ATI2\r\r\n0.0.0.0\r\n\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: network is down")
         peer.answers = {b"ATI2\r": b"\r\nOK\r\n"}
-        self.assertEqual(v.run("ipaddr"), "ipaddr: no address (no wifi?)")
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no address")
         peer.answers = {b"ATI2\r": b"\r\nERROR\r\n"}
         self.assertEqual(v.run("ipaddr"), "ipaddr: the modem said ERROR")
         peer.answers = {}

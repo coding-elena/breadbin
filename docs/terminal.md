@@ -86,7 +86,7 @@ screen /dev/ttyS0
 atdtoasisbbs.hopto.org:6400
 ```
 
-- **CTRL-A k** quits (the screen is cleared), **CTRL-A a** sends a CTRL-A. On a modem line it hangs up first: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up; tcpser closes the call). That takes about 2.5 s; without a call the modem just answers `OK`. On a terminal line nothing is sent.
+- **CTRL-A k** quits (the screen is cleared), **CTRL-A CTRL-A** sends a CTRL-A, **CTRL-A h** hangs up the modem and stays in `screen` (on a modem line only). On a modem line, CTRL-A k hangs up first: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up; tcpser closes the call). That takes about 2.5 s; without a call the modem just answers `OK`. On a terminal line nothing is sent.
 - The C64's keys become what an ANSI terminal sends:
 
   | C64 key | Sent |
@@ -100,6 +100,9 @@ atdtoasisbbs.hopto.org:6400
   | F1-F8 | nothing |
 
   A host that wants DEL (`$7F`) to erase, such as a Linux shell with `stty erase ^?`, sees BS instead: use `stty erase ^H` there (bash's line editor takes both).
+- `screen -p /dev/ttyS0` is a PETSCII terminal instead, for C64 BBSes: what arrives is drawn as the C64's own CHROUT would (colours, reverse, cursor codes, clear, quote and insert mode), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
+- The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults, the text on the screen stays. A CTRL-A followed by anything else is passed on as usual.
+- Once the terminal is up, `screenw` draws the help line (the CTRL-A keys) and the mode it starts in (`ANSI mode` or `PETSCII mode`).
 - While it runs the line is in binary mode: every byte passes as it is, both ways, and what arrives is drawn straight into screen RAM by `screenw`, its second process.
 - Understood: cursor movement and positioning, erasing (`J`, `K`, `X`), inserting and deleting lines and characters, the scroll region, save and restore, foreground colours 30-37 and 90-97 with bold as bright, background colours 40-47 and 100-107, reverse video, wrapping, and the replies to `ESC [ 6 n` (cursor position) and `ESC [ c`, which BBSes use to detect ANSI. Bytes `$80`-`$FF` are code page 437: box drawing and blocks become PETSCII graphics, accented letters plain ones.
 - Background colours: the C64 has one background for the whole screen and one colour a cell, so a character on an ANSI background is drawn reversed in the background's colour (its shape shows in the screen's own background, and its foreground colour is lost), and erasing on a background fills with reversed spaces. A background the same as the screen's counts as none.
@@ -112,7 +115,8 @@ atdtoasisbbs.hopto.org:6400
 
 - The modem must be in command mode: during a call `ATI2` would go to the far end. Hang up first (CTRL-A h in `screen`).
 - It puts the line in binary mode while it asks (`conmode` on its descriptor of `/dev/ttyS0`), so the modem's answer isn't echoed back to it, and waits about 4 seconds at most.
-- It fails (exit code 1) on a line that is not a modem line, when the modem answers `ERROR`, when it answers `OK` with no address (not on a WiFi network) and when nothing answers.
+- It fails (exit code 1) on a line that is not a modem line, when the modem has no network, when it answers `ERROR`, when it answers `OK` with no address and when nothing answers.
+- A Zimodem that isn't on a WiFi network answers `0.0.0.0`; `ipaddr` then prints `ipaddr: network is down`, as Unix does.
 - While `screen` is running the line is `screen`'s alone: `ipaddr` then fails with `ipaddr: /dev/ttyS0: device busy`.
 
 ## On a real C64

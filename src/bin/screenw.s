@@ -1,6 +1,7 @@
 ; screenw: screen's receiver (screen starts it; not a command of its own)
 ;
-;   screenw P       P: one byte, screen's pid; stdin is the serial line
+;   screenw P [p]   P: one byte, screen's pid; stdin is the serial line;
+;                   a second argument (screen -p): start in PETSCII mode
 ;
 ; Puts the serial line in binary mode (conmode 2: every byte as it comes,
 ; a read returns all that is waiting) and draws what arrives straight
@@ -10,12 +11,15 @@
 ; own cursor while it waits.
 ;
 ; Two modes (variable "mode"):
-;   0 PETSCII  every byte is drawn as CHROUT would (the mode at the start)
-;   1 ANSI     an ANSI (VT100) terminal
+;   0 PETSCII  every byte is drawn as CHROUT would (the mode at the start
+;              with screen -p)
+;   1 ANSI     an ANSI (VT100) terminal (the mode at the start otherwise)
+; At the start it draws the help line (screen's CTRL-A keys) and the mode,
+; below screen's welcome text: it shows that the terminal is up.
 ; PETSCII -> ANSI is detected from the data: ESC [ (an ESC not followed
 ; by [ is dropped, as CHROUT does). Ctrl-A p ($01, then 'p' or 'P') from
 ; the line toggles between PETSCII and ANSI in either direction; Ctrl-A
-; followed by anything else is dropped and that byte is handled as usual.
+; followed by anything else is handled as usual, and so is that byte.
 ; A switch resets the attributes (colour, reverse, quote and insert
 ; mode, scroll region); the screen and the cursor position are kept.
 ; Entering ANSI takes the colour in use as its default one and selects
@@ -27,11 +31,13 @@
 ;   scrolls up at the bottom right
 ;   CR $0D/$8D: next line, column 0; reverse, quote and insert mode off
 ;   $11 $91 $1D $9D cursor down/up/right/left (down and right scroll at
-;   the bottom), $13 home, $93 clear, $14 DEL, $94 INST (insert mode:
-;   the control codes typed next are shown reversed, DEL still works)
+;   the bottom), $13 home, $93 clear (the line links too), $14 DEL, $94
+;   INST (insert mode: the control codes sent next are shown reversed,
+;   DEL too, as many as INST made room for)
 ;   $12/$92 reverse on/off, the 16 colour codes, $0E/$8E lowercase /
 ;   uppercase charset ($D018), $08/$09 lock / unlock that switch ($0291)
-;   quote mode ($22 toggles it): the control codes are shown reversed
+;   quote mode ($22 toggles it): the control codes are shown reversed,
+;   but DEL still deletes
 ;   everything else ($07, $0A, F keys, ...) is ignored, as on the C64
 ;   Logical lines are kept (typing past column 40 links the next row; CR
 ;   skips the whole linked line; DEL at column 0 goes back up). Not done:
@@ -46,14 +52,21 @@
 ;   @ P (characters), m (colours), s u, r (scroll region),
 ;   n (5n, 6n: replies on the line), c (device attributes),
 ;   ? 25 h/l (cursor), ? 7 h/l (wrap)
-;   m: 0 1 7 22 27 30-37 39 90-97; backgrounds (one per screen on the
-;   C64) and the rest are ignored
+;   m: 0 1 7 22 27 30-37 39 90-97, backgrounds 40-47 49 100-107; the
+;   rest is ignored. The C64 has one background a screen and one colour
+;   a cell, so a cell on a background is drawn reversed in the
+;   background's colour (its foreground colour is lost) and erasing on a
+;   background fills with reversed spaces; under a background 7 (reverse)
+;   draws the cell plain in that colour. A background equal to the
+;   screen's ($D021) counts as none
 ;   bytes $80-$FF as code page 437 (box drawing and blocks -> the nearest
 ;   PETSCII graphics, accented letters -> plain ones)
 ; Columns past 40 are clamped to the last one.
 ;
 ; It ends when the line hangs up, on a read error, or when it sees that
-; screen has gone (checked once per read, with kill signal 0).
+; screen has gone (checked once per read, with kill signal 0). Then it
+; puts back the console's text colour, reverse off and the lowercase
+; charset (screen does the same on CTRL-A k, where screenw is killed).
 ;
 ; vibed by Lenu
 ;
@@ -92,9 +105,16 @@ start:
         ldy #0
         lda (src),y
         sta ppid
+        lda #2              ; a second argument (screen -p): PETSCII
+        jsr argn
+        lda #0
+        bcs @ps
+        lda #1
+@ps:    sta pstart
         lda #2              ; binary: no translation, whole reads
         jsr SYS_CONMODE
         lda $0286           ; the console's text colour
+        sta ocol
         and #15
         sta defcol
         jsr reset
@@ -109,6 +129,18 @@ start:
 @r:     sta row
         lda #0
         sta cx
+        lda #<s_help        ; the help line: the terminal is up
+        ldx #>s_help
+        jsr say
+        lda pstart
+        bne @pet
+        jsr enter_ansi      ; ANSI unless screen -p
+        lda #<s_ansi
+        ldx #>s_ansi
+        jmp @hl
+@pet:   lda #<s_pet
+        ldx #>s_pet
+@hl:    jsr say
 
 @main:  jsr cur_draw
         lda #<ibuf
@@ -142,13 +174,44 @@ start:
         bne @feed
         jmp @main
 @end:   jsr cur_hide
+        lda ocol            ; the console's colour, no reverse, lowercase
+        sta $0286
+        lda #0
+        sta $c7
+        lda VIC_D018
+        ora #2
+        sta VIC_D018
 @bad:   lda #0
         jmp SYS_EXIT
+
+; say: the NUL-terminated ASCII text at A/X, drawn at the cursor in the
+; current colour (LF: column 0 of the next row, scrolling at the bottom).
+; It uses src: a whole-screen scroll (pdown) doesn't
+say:    sta src
+        stx src+1
+        ldy #0
+@l:     lda (src),y
+        beq @r
+        sty tmp3
+        cmp #10
+        bne @c
+        lda #0
+        sta cx
+        jsr pdown
+        jmp @n
+@c:     jsr map
+        jsr ppr
+@n:     ldy tmp3
+        iny
+        bne @l
+@r:     rts
 
 ; ---------------------------------------------------------------------
 ; reset: attributes, modes and margins as at the start
 reset:  lda #$ff
         sta fgidx
+        sta bgidx
+        sta bgcol
         lda #0
         sta bold
         sta rev
@@ -247,9 +310,9 @@ pfeed:  ldx pe              ; ESC pending: is it ESC [ ?
         bcc @prn
         cmp #$a0
         bcs @prn
-@ctl:   ldx quote           ; quote mode: control codes are shown
-        bne prevctl
-        ldx ins             ; insert mode: the same, but DEL works
+@ctl:   ldx ins             ; insert mode: control codes are shown,
+        bne prevctl         ; DEL too
+        ldx quote           ; quote mode: the same, but DEL deletes
         beq @act
         cmp #$14
         bne prevctl
@@ -400,7 +463,8 @@ pleft:  lda cx              ; $9D: at column 0 the end of the row above
         sta cx
 @r:     rts
 
-pclr:   jsr clr_all         ; $93: clear, home
+pclr:   jsr pinit           ; $93: no line links left, clear, home
+        jsr clr_all
         jmp home
 
 ; pdel: $14: the cell left of the cursor goes, the rest of the row comes
@@ -530,6 +594,10 @@ feed:   ldx ca              ; Ctrl-A seen: is this the 'p'?
         beq switch
         cmp #'P'
         beq switch
+        pha                 ; not p: the Ctrl-A held back first
+        lda #1
+        jsr @go
+        pla
 @nca:   cmp #1              ; Ctrl-A: look at the next byte
         bne @go
         sta ca
@@ -549,11 +617,12 @@ afeed:  cmp #$20
         beq @del
         jsr map
         jmp putc
-@del:   
+@del:   lda #0              ; DEL: as BS
+        sta wrap
         lda cx
-        beq @r  ; start of line
+        beq @r              ; start of line
         dec cx
-        bpl @r
+        rts
 @state: cpx #1
         bne @s2
         jmp esc
@@ -578,7 +647,10 @@ map:    cmp #$80
 
 ; putc: A = a screen code -> the cursor, then the cursor moves on
 putc:   eor rev
-        pha
+        ldx bgcol           ; on a background: reversed, in its colour
+        bmi @nb
+        eor #$80
+@nb:    pha
         lda wrap            ; the last column was written: wrap first
         beq @nw
         lda #0
@@ -589,8 +661,10 @@ putc:   eor rev
         ldy cx
         pla
         sta (scr),y
+        lda bgcol
+        bpl @bc
         lda curcol
-        sta (colp),y
+@bc:    sta (colp),y
         cpy #39
         bcc @inc
         lda awrap
@@ -899,13 +973,14 @@ c_ech:  jsr n1
 span:   sta tmp
         stx tmp2
         jsr setrow
+        jsr blank
         ldy tmp
 @l:     cpy tmp2
         beq @w
         bcs @r
-@w:     lda #$20
+@w:     lda bch
         sta (scr),y
-        lda curcol
+        lda bcol
         sta (colp),y
         iny
         bne @l
@@ -914,14 +989,29 @@ span:   sta tmp
 ; clr_row: X = row, blanked.  clr_all: every row
 clr_row:
         jsr rowptr
+        jsr blank
         ldy #39
-@l:     lda #$20
+@l:     lda bch
         sta (scr),y
-        lda curcol
+        lda bcol
         sta (colp),y
         dey
         bpl @l
         rts
+; blank: bch/bcol = an erased cell: a space in the text colour, or on a
+; background a reversed space in its colour (X kept)
+blank:  lda bgcol
+        bmi @n
+        sta bcol
+        lda #$a0
+        sta bch
+        rts
+@n:     lda curcol
+        sta bcol
+        lda #$20
+        sta bch
+        rts
+
 clr_all:
         ldx #24
 @l:     jsr clr_row
@@ -1143,6 +1233,7 @@ c_sgr:  ldx #0
         bne @p1
         lda #$ff            ; 0: everything off
         sta fgidx
+        sta bgidx
         lda #0
         sta bold
         sta rev
@@ -1179,27 +1270,64 @@ c_sgr:  ldx #0
         sbc #29             ; carry clear: - 30
         sta fgidx
         jmp @nx
-@p7:    cmp #90
+@p7:    cmp #40
+        bcc @nx
+        cmp #48
+        bcs @p8
+        sbc #39             ; carry clear: - 40
+        sta bgidx
+        jmp @nx
+@p8:    cmp #49
+        bne @p9
+        lda #$ff
+        sta bgidx
+        bne @nx
+@p9:    cmp #90
         bcc @nx
         cmp #98
-        bcs @nx
+        bcs @p10
         sbc #81             ; carry clear: - 90 + 8
         sta fgidx
+        jmp @nx
+@p10:   cmp #100
+        bcc @nx
+        cmp #108
+        bcs @nx
+        sbc #91             ; carry clear: - 100 + 8
+        sta bgidx
 @nx:    ldx tmp3
         inx
         cpx np
-        beq @l
-        bcc @l
+        beq @j
+        bcs @dn
+@j:     jmp @l              ; the next parameter (too far for a branch)
+@dn:
         ; the colour from fgidx and bold
         lda fgidx
         bmi @def
         ora bold
         tax
         lda ctab,x
-        sta curcol
-        rts
+        bpl @fs             ; always: 0-15
 @def:   lda defcol
-        sta curcol
+@fs:    sta curcol
+        ; fall through
+
+; setbg: bgcol = the C64 colour of bgidx, $ff for none (also when it is
+; the screen's own background)
+setbg:  lda bgidx
+        bmi @nb
+        tax
+        lda ctab,x
+        sta tmp
+        lda $d021
+        and #15
+        cmp tmp
+        beq @nb
+        lda tmp
+        .byte $2c           ; bit abs: skip the lda #$ff
+@nb:    lda #$ff
+        sta bgcol
         rts
 
 ; ---------------------------------------------------------------------
@@ -1216,6 +1344,10 @@ save:   lda row
         sta sv_bold
         lda rev
         sta sv_rev
+        lda bgidx
+        sta sv_bgi
+        lda bgcol
+        sta sv_bgc
         rts
 restore:
         lda sv_row
@@ -1230,6 +1362,10 @@ restore:
         sta bold
         lda sv_rev
         sta rev
+        lda sv_bgi
+        sta bgidx
+        lda sv_bgc
+        sta bgcol
         lda #0
         sta wrap
         rts
@@ -1403,6 +1539,9 @@ cptab:  .byte $43,$15,$05,$01,$01,$01,$01,$03  ; 80 Ç ü é â ä à å ç
         .byte $0f,$2e,$2e,$56,$0e,$32,$a0,$20  ; F8 ° ∙ · √ ⁿ ² ■ nbsp
 
 s_bel:  .byte 7
+s_help: .byte "Ctrl-A: k)quit h)hangup Ctrl-A)Ctrl-A", 10, 0
+s_ansi: .byte "ANSI mode", 10, 10, 0
+s_pet:  .byte "PETSCII mode", 10, 10, 0
 s_ok:   .byte $1b, "[0n"
 s_da:   .byte $1b, "[?1;0c"
 
@@ -1413,6 +1552,8 @@ n:      .res 1
 ip:     .res 1
 ppid:   .res 1
 mode:   .res 1          ; 0 PETSCII, 1 ANSI
+pstart: .res 1          ; 1: screen -p, start in PETSCII
+ocol:   .res 1          ; the console's text colour at the start
 ca:     .res 1          ; the last byte was Ctrl-A (either mode)
 pe:     .res 1          ; PETSCII: the last byte was ESC
 quote:  .res 1          ; PETSCII: quote mode (0 or 1)
@@ -1433,6 +1574,10 @@ curcol: .res 1
 fgidx:  .res 1          ; $ff default, 0-7 normal, 8-15 bright
 bold:   .res 1          ; 0 or 8
 rev:    .res 1          ; 0 or $80
+bgidx:  .res 1          ; $ff none, 0-7 normal, 8-15 bright
+bgcol:  .res 1          ; its C64 colour, $ff none (or the screen's own)
+bch:    .res 1          ; blank: an erased cell's code
+bcol:   .res 1          ;        and its colour
 curvis: .res 1
 cur_on: .res 1
 cur_r:  .res 1
@@ -1444,6 +1589,8 @@ sv_col: .res 1
 sv_fg:  .res 1
 sv_bold: .res 1
 sv_rev: .res 1
+sv_bgi: .res 1
+sv_bgc: .res 1
 tmp:    .res 1
 tmp2:   .res 1
 tmp3:   .res 1
