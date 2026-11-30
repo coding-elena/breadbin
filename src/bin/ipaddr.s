@@ -14,8 +14,9 @@
 ; back to it as a cooked line would.
 ;
 ; Exit code 1, with a message, when there is no modem line, the line is
-; busy (screen is running), the modem answers ERROR or no address (not on
-; a WiFi network), or nothing at all within about 4 seconds.
+; busy (screen is running), the modem has no network (a Zimodem off WiFi
+; answers 0.0.0.0: "network is down", as on Unix), answers ERROR or no
+; address, or nothing at all within about 4 seconds.
 ;
 ; vibed by Lenu
 ;
@@ -101,7 +102,18 @@ done:   ldx fd              ; the line cooked again
         jsr SYS_CONMODE
         lda iplen
         beq @none
-        lda #<ipbuf
+        ldy #0              ; 0.0.0.0: the card has no network
+@z:     lda ipbuf,y
+        cmp s_any,y
+        bne @show
+        tax
+        beq @down           ; both ended: the same
+        iny
+        bne @z
+@down:  lda #<s_netdown
+        ldx #>s_netdown
+        jmp fail
+@show:  lda #<ipbuf
         ldx #>ipbuf
         jsr print
         lda #<s_nl
@@ -227,6 +239,8 @@ s_nl:     .byte 10, 0
 s_nomodem: .byte "ipaddr: no modem on /dev/ttyS0", 10, 0
 s_error:  .byte "ipaddr: the modem said ERROR", 10, 0
 s_noaddr: .byte "ipaddr: no address", 10, 0
+s_netdown: .byte "ipaddr: network is down", 10, 0
+s_any:    .byte "0.0.0.0", 0
 s_noans:  .byte "ipaddr: no answer from the modem", 10, 0
 
 .segment "BSS"
