@@ -77,6 +77,30 @@ Then start the C64 with the same options as before (`make run-tty`, or the `x64s
 
 At boot tcpser answers the `AT` with `OK`, so Breadbin marks the line as a modem line: **no `login:` is started** on `/dev/ttyS0`, and the line is left free for a program that talks to the modem. If tcpser isn't running (or you use socat), the line gets its login as before.
 
+### A WiFi modem in VICE: wifitcpser
+
+[wifitcpser](https://github.com/coding-elena/wifitcpser) emulates a Hayes-compatible WiFi modem, including outgoing TCP calls and a simulated WiFi network. It listens on `127.0.0.1:25232` by default, the address and port used by `make run-tty`. Start it before VICE, in its checkout directory:
+
+```
+python3 wifitcpser.py -s 9600 --ssid HOME
+```
+
+`-s 9600` sets the modem's output pacing to Breadbin's line speed. `--ssid HOME` starts with simulated WiFi connected; omit it to start disconnected. The included `wifi_list.txt` defines the simulated networks, and joining one does not configure or connect a real WiFi device.
+
+In another terminal, from the Breadbin checkout, run:
+
+```
+make run-tty
+```
+
+At boot the emulator answers Breadbin's `AT` probe, so the line is marked as a modem line and no `login:` is started on `/dev/ttyS0`. On the C64 console, use `screen /dev/ttyS0` and dial with a Hayes command, for example:
+
+```
+atdt"bbs.example.org:6400"
+```
+
+The emulator supports outgoing calls, not incoming connections, and implements a subset of WiFi-modem AT commands. With its default `--telnet auto`, Telnet negotiation is enabled for port 23; use `--telnet on` when dialing a Telnet service on another port. See the [wifitcpser README](https://github.com/coding-elena/wifitcpser) for its commands and options.
+
 ## Calling out: screen
 
 `screen /dev/ttyS0` turns the C64 into an ANSI (VT100) terminal on the serial line, 40 x 25 in colour. With tcpser, dial a BBS or a telnet host with `atdt host:port`:
