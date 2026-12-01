@@ -4,7 +4,7 @@
 ;               "cmfd: fd7: ..." and "cmfd: file: ..." with the errors,
 ;               then on the console (fd 1) and prints "console ok"
 ;   cmfd hold   opens /dev/ttyS0, puts it in binary mode and sleeps
-;               until killed, holding the line (as screenw does)
+;               until killed, holding the line (as screen does)
 .include "../../include/breadbin.inc"
 .import argn, perr
 .segment "CODE"

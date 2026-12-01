@@ -118,17 +118,21 @@ atdtoasisbbs.hopto.org:6400
   | RETURN | CR (`$0D`) |
   | INST/DEL | BS (`$08`): the Hayes backspace (tcpser's `S5`), so `atdt` lines can be corrected; most BBSes take it too |
   | cursor keys | `ESC [ A` / `B` / `C` / `D` |
-  | CLR/HOME | nothing: it is the same key code as CTRL-A, the prefix |
+  | CLR/HOME | nothing: like CTRL-A, it is the prefix |
   | SHIFT CLR/HOME | form feed (`$0C`, CTRL-L) |
-  | CTRL-letters | `$01`-`$1A`, except CTRL-A (the prefix), CTRL-B/F/N/P (the cursor keys' codes) and CTRL-J (RETURN's code: sends CR) |
-  | F1-F8 | nothing |
+  | CTRL-letters | `$01`-`$1A`, except CTRL-A (the prefix) and those that are the same key code as a C64 key: CTRL-M (RETURN), CTRL-Q (cursor down), CTRL-S (HOME: the prefix), CTRL-T (INST/DEL) |
+  | F1-F8, CTRL and C= colour keys | nothing |
+  | RUN/STOP | ends `screen` at once, without hanging up or putting the console's colours back: use CTRL-A k |
 
   A host that wants DEL (`$7F`) to erase, such as a Linux shell with `stty erase ^?`, sees BS instead: use `stty erase ^H` there (bash's line editor takes both).
-- `screen -p /dev/ttyS0` is a PETSCII terminal instead, for C64 BBSes: what arrives is drawn as the C64's own CHROUT would (colours, reverse, cursor codes, clear, quote and insert mode), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
-- The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults, the text on the screen stays. A CTRL-A followed by anything else is passed on as usual.
-- Once the terminal is up, `screenw` draws the help line (the CTRL-A keys) and the mode it starts in (`ANSI mode` or `PETSCII mode`).
-- While it runs the line is in binary mode: every byte passes as it is, both ways, and what arrives is drawn straight into screen RAM by `screenw`, its second process.
+- `screen -p /dev/ttyS0` is a PETSCII terminal instead, for C64 BBSes: what arrives goes to the C64's own CHROUT (colours, reverse, cursor codes, clear, INST/DEL; quote and insert mode are switched off after every byte, as C64 terminal programs do, so a control code always acts), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`, graphics and colour keys too. The case can change: the BBS may send `$0E`/`$8E` (lower and upper case), and SHIFT+C= switches it. `$08`/`$09` (lock and unlock) are ignored. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
+- The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults. Going to PETSCII clears the screen; going to ANSI keeps the text on it. A CTRL-A followed by anything else is passed on as usual.
+- Once the terminal is up, `screen` prints the help line (the CTRL-A keys) and the mode it starts in (`ANSI mode` or `PETSCII mode`).
+- While it runs the line is in binary mode: every byte passes as it is, both ways. In ANSI mode what arrives is drawn straight into screen RAM; in PETSCII mode the KERNAL draws it.
+- On CTRL-A k the screen is cleared and the console's text, border and background colours, its lowercase charset and its charset lock come back, whatever the BBS changed.
 - Understood: cursor movement and positioning, erasing (`J`, `K`, `X`), inserting and deleting lines and characters, the scroll region, save and restore, foreground colours 30-37 and 90-97 with bold as bright, background colours 40-47 and 100-107, reverse video, wrapping, and the replies to `ESC [ 6 n` (cursor position) and `ESC [ c`, which BBSes use to detect ANSI. Bytes `$80`-`$FF` are code page 437: box drawing and blocks become PETSCII graphics, accented letters plain ones.
+- Not understood: string sequences (`ESC _`, `ESC P`, `ESC ]` up to `ESC \`). Their text shows on the screen: Synchronet's terminal check prints `SyncTERM:Q;libsndfile` there; the rest of its screen is drawn as usual.
+- DEL: the C64 erases nothing by itself; the far end's echo does. In ANSI mode BS and DEL from the line only move the cursor left (a BBS erases with BS, space, BS); in PETSCII mode a `$14` from the line deletes, as on a C64.
 - Background colours: the C64 has one background for the whole screen and one colour a cell, so a character on an ANSI background is drawn reversed in the background's colour (its shape shows in the screen's own background, and its foreground colour is lost), and erasing on a background fills with reversed spaces. A background the same as the screen's counts as none.
 - Not on a C64 screen: 80 columns (positions past column 40 stay on the last one). Most BBSes ask how wide the screen is: answer 40. A BBS that asks about linefeeds wants yes: a CR alone only returns to the start of the line.
 - It runs on the console only. On a modem line no `login` runs there. Without a modem, `init`'s login on `/dev/ttyS0` waits while `screen` runs (the line is `screen`'s alone in binary mode) and answers again after CTRL-A k.
@@ -218,6 +222,6 @@ See [programming.md](programming.md).
 - **No file owners or permissions.** Every user can read, change or delete every file. c64fs inodes have no owner field yet.
 - **One serial line, 9600 baud.** A full 40×25 screen takes about a second to draw.
 - **Typing during disk activity.** While the disk is busy, the serial line is paused for a few jiffies at a time (RTS off) so that its interrupts can't spoil the disk's timing. A terminal with RTS/CTS waits; one without it (VICE's TCP line) can lose characters typed during long disk work. Typing at normal speed is fine; pasting a lot at once while the disk runs is not.
-- **RESTORE during a disk transfer** may be ignored. Press it again.
+- **RESTORE during a disk transfer**, or just while a byte from the serial line is being served, may be ignored. Press it again.
 - **Memory:** every logged-in user has a shell, about 20 pages of the 125-page program pool and 2 of the 12 process slots.
 - **Not with GeoRAM** (same address as the cartridge).

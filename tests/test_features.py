@@ -817,8 +817,8 @@ class ScreenKeys(unittest.TestCase):
 
 
 class ScreenPetscii(unittest.TestCase):
-    """screen -p: screenw starts in PETSCII mode (bytes drawn as CHROUT
-    would) and the keys go out as a C64 sends them (pkey in screen.s)."""
+    """screen -p: it starts in PETSCII mode (bytes go to CHROUT) and the
+    keys go out as a C64 sends them; leaving puts the console back."""
 
     def test_petscii_keys_and_display(self):
         peer = SerialPeer()
@@ -827,6 +827,7 @@ class ScreenPetscii(unittest.TestCase):
         self.addCleanup(v.close)
         peer.accept()
         v.wait_shell()
+        col0, lock0 = v.mem(0x0286, 0x0286)[0], v.mem(0x0291, 0x0291)[0]
         v.type("screen -p /dev/ttyS0\n")
         v.wait_for("k)quit")
         v.wait_for("PETSCII mode")
@@ -854,10 +855,29 @@ class ScreenPetscii(unittest.TestCase):
         # a clear CR goes from row 0 to row 1, not past it
         peer.send("\x92\x93" + "X" * 41 + "\x93\rY")
         wait_mem(0x0428, [0x19])
-        # quote mode: DEL still deletes; insert mode: DEL is shown reversed
-        peer.send("\x93\"A\x14\rB\x9d\x94\x14\r")   # CR: screenw's cursor off B
-        wait_mem(0x0400, [0x22, 0x20])
-        wait_mem(0x0428, [0x94, 0x02])
+        # no quote or insert mode, as in C64 terminal programs: after a "
+        # reverse on acts; INST makes room and X fills it
+        peer.send("\x93\"\x12A\x92\rB\x9d\x94X\r")   # CR: screen's cursor off B
+        wait_mem(0x0400, [0x22, 0x81])
+        wait_mem(0x0428, [0x18, 0x02])
+        # the BBS tries to lock the case ($08: ignored), switches it, goes
+        # red and reverse: CTRL-A k puts the console back and clears the
+        # screen
+        peer.send("\x08\x8e\x1c\x12")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0xd018, 0xd018)[0] & 2:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 0)     # uppercase
+        self.assertEqual(v.mem(0x0291, 0x0291)[0] & 0x80, 0)  # still unlocked
+        v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
+        v._cmd("x", wait=0.25)
+        v.wait_for("[screen is terminating]")
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 2)     # lowercase
+        self.assertEqual(v.mem(0x0291, 0x0291)[0], lock0)
+        self.assertEqual(v.mem(0x0286, 0x0286)[0], col0)
+        self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])     # reverse off
+        self.assertEqual(list(v.mem(0x00d4, 0x00d4)), [0])     # quote mode off
+        self.assertEqual(v.screen_lines()[0].strip(), "[screen is terminating]")
 
     def test_ansi_without_p(self):
         peer = SerialPeer()
@@ -869,11 +889,20 @@ class ScreenPetscii(unittest.TestCase):
         self.assertIn("usage: screen [-p] /dev/ttyS0", v.run("screen -x"))
         v.type("screen /dev/ttyS0\n")
         v.wait_for("ANSI mode")
+        time.sleep(1)
+        # CTRL-A p: to PETSCII on a clear screen, C drawn at home by CHROUT
+        peer.send("\x1b[10;5HAB\x01pC")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x03:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x03)
+        row9 = 0x0400 + 40 * 9
+        self.assertEqual(list(v.mem(row9 + 4, row9 + 5)), [0x20, 0x20])  # AB gone
 
 
 class ScreenWithLogin(unittest.TestCase):
     """screen on a line where init's login also reads (a terminal, not a
-    modem): while screenw holds the line in binary mode the login waits,
+    modem): while screen holds the line in binary mode the login waits,
     so what comes in reaches screen; after screen quits the login works."""
 
     def test_screen_owns_the_line(self):
@@ -907,7 +936,7 @@ class ScreenWithLogin(unittest.TestCase):
 
 
 class ScreenBackgrounds(unittest.TestCase):
-    """ANSI backgrounds (CSI 40-47, 100-107 m) in screenw: the C64 has one
+    """ANSI backgrounds (CSI 40-47, 100-107 m) in screen: the C64 has one
     background a screen, so such a cell is drawn reversed in the
     background's colour, and erasing fills with reversed spaces. A
     background equal to the screen's counts as none; under a background
@@ -1005,7 +1034,7 @@ class IpAddr(unittest.TestCase):
         self.assertEqual(v.run("ipaddr"), "ipaddr: no answer from the modem")
         peer.answers = {b"ATI2\r": b"10.0.0.7\r\nOK\r\n"}
         self.assertEqual(v.run("ipaddr | cat"), "10.0.0.7")   # stdout is ours
-        # a process holding the line in binary mode (as screenw does): busy
+        # a process holding the line in binary mode (as screen does): busy
         v.type("/test/cmfd hold &\n")
         v.wait_for("held")
         m = peer.mark()
