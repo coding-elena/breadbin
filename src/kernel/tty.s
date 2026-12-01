@@ -137,6 +137,8 @@ tty_nmihook:
         bpl @rst
         lda ACIA_ST         ; reading it releases the chip's line
         bmi @acia
+        lda t_busy          ; inside a tty_nmi pass: a late ACIA NMI (its
+        bne @done           ; status read cleared the bit), not RESTORE
         lda hold_cnt        ; just put on hold for the disk: a late ACIA
         bne @done           ; NMI, not RESTORE
 @rst:   ldx cur             ; RESTORE while a serial-line process runs: not
@@ -704,7 +706,7 @@ hangup: ldx #MAXPROC-1
 ; to CR LF) and a read returns all that is waiting: for a terminal program.
 ; In binary mode only the process that set it reads the line (tty_rd),
 ; and only it may change the mode while it lives: anyone else gets EBUSY
-; (screen's line can't be taken from screenw). Returns A = 0 or EBUSY.
+; (screen's line can't be taken from it). Returns A = 0 or EBUSY.
 tty_mode:
         lda t_raw
         cmp #2
@@ -772,8 +774,8 @@ tty_rd: lda t_raw
         beq @cooked
         cmp #2
         bcc @raw
-        ldx cur             ; binary: the line is its owner's alone (screen's
-        lda p_pid,x         ; screenw). Any other reader, such as init's
+        ldx cur             ; binary: the line is its owner's alone (such
+        lda p_pid,x         ; as screen). Any other reader, such as init's
         cmp t_rawpid        ; login, waits as if nothing came, and gets the
         bne @wait           ; line back cooked when the owner has gone
         ldy #0              ; all that is waiting, up to r1 (255)

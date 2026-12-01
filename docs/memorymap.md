@@ -69,11 +69,11 @@ Reachable only with `$01 = $35` and interrupts off.
 
 | Segment | Range | Used / available | Symbols |
 |---|---|---|---|
-| LOWDATA | `$02A7`–`$02F8` | 82 / 89 B | `tty_on` `$02A7`, `tty_st` `$02A8`, `hold_cnt` `$02A9`, `fg_tty` `$02AA`, `tty_of` `$02AB`, `tty_irqhook` `$02D8`, `tty_athook` `$02E5`, `tty_rdhook` `$02EF` |
-| LOWCODE | `$0334`–`$03DF` | 172 / 204 B | `tty_nmihook` `$0334`, `tty_sigchk` `$0373`, `tty_chrhook` `$0387`, `tty_wrhook` `$03B6`, `tty_cmhook` `$03C0` |
-| INIT | `$4E15`–`$4F39` | 293 B | `tty_boot` `$4E15`, `tty_init` `$4E2C`, `modem_probe` |
+| LOWDATA | `$02A7`–`$02FA` | 84 / 89 B | `tty_on` `$02A7`, `tty_st` `$02A8`, `hold_cnt` `$02A9`, `fg_tty` `$02AA`, `t_busy` `$02AB`, `t_again` `$02AC`, `tty_of` `$02AD`, `tty_irqhook` `$02DA`, `tty_athook` `$02E7`, `tty_rdhook` `$02F1` |
+| LOWCODE | `$0334`–`$03FE` | 203 / 204 B | `tty_nmihook` `$0334`, `tty_sigchk` `$0378`, `tty_chrhook` `$038C`, `tty_wrhook` `$03BB`, `tty_cmhook` `$03C5` |
+| INIT | `$4E36`–`$4F5A` | 293 B | `tty_boot` `$4E36`, `tty_init` `$4E4D`, `modem_probe` `$4EAA` |
 | JTCODE | `$CFA8`–`$CFFB` | 84 / 88 B | `tcall` `$CFA8`, `tty_hold` `$CFBF`, `tty_write` `$CFD1`, `tty_read` `$CFD4` |
-| HICODE | `$EE21`–`$F292` | 1138 B | `tty_nmi` `$EE21`, `tty_tick` `$EEAD`, `hangup` `$EF07`, `tty_mode` `$EF45`, `raw_alive` `$EF5F`, `tty_rw` `$EF80`, `tty_rd` `$EFA5`, `rx_get` `$F0B4`, `in_map` `$F0CC`, `tty_wr` `$F134`, `tx_room` `$F180`, `out_byte` `$F18C`, `put_dec1` `$F232`, `put_str` `$F24F`, `tx_put` `$F25B`, `strs` `$F26F`–`$F28A`, `esc_in`/`esc_out` `$F28B`–`$F292` |
+| HICODE | `$EE21`–`$F2D4` | 1204 B | `tty_nmi` `$EE21`, `tty_tick` `$EED3`, `hangup` `$EF2D`, `tty_mode` `$EF6B`, `raw_alive` `$EFA1`, `tty_rw` `$EFC2`, `tty_rd` `$EFE7`, `rx_get` `$F0F6`, `in_map` `$F10E`, `tty_wr` `$F176`, `tx_room` `$F1C2`, `out_byte` `$F1CE`, `put_dec1` `$F274`, `put_str` `$F291`, `tx_put` `$F29D`, `strs` `$F2B1`–`$F2CC`, `esc_in`/`esc_out` `$F2CD`–`$F2D4` |
 | TTYBSS | `$F31E`–`$F480` | 355 B | `rx_buf` `$F31E` (128), `tx_buf` `$F39E` (128), `lbuf` `$F41E` (80), `rx_head`/`rx_tail`/`tx_head`/`tx_tail` `$F46E`–`$F471`, `lb_len`/`lb_rpos`/`lb_ready` `$F472`–`$F474`, `t_raw` `$F475` (2 = binary), `t_rawpid` `$F476`, `i_esc` `$F477`, `i_cr` `$F478`, `o_esc` `$F479`, `o_row` `$F47A`, `t_dcd` `$F47B`, `tf_wake`/`tf_int`/`tf_stp`/`tf_hup` `$F47C`–`$F47F`, `t_px` `$F480` |
 | I/O | `$DE00`–`$DE03` | | ACIA data, status, command, control |
 
