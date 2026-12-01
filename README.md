@@ -68,6 +68,7 @@ This assembles the kernel and every program in `src/bin/`, and packs them with t
 
 ```sh
 make run        # boots build/breadbin.d64 in VICE
+make run-fast   # the same in a few seconds: warp until the login prompt
 make run-reu    # same, with a 512 KB REU (/tmp becomes a RAM disk)
 x64sc -georam -georamsize 512 -autostart build/breadbin.d64   # or a GeoRAM
 x64sc -drive9type 1541 -9 other.d64 -autostart build/breadbin.d64   # with a drive 9
