@@ -17,10 +17,17 @@
 ;            discipline and the ANSI translation, called with tcall
 ;
 ; The NMI handler (main.s) calls tty_nmihook, which serves the ACIA through
-; tty_nmi: bytes go between the chip and two 128-byte rings, and only
-; flags are raised. The 60 Hz IRQ calls tty_tick (tty_irqhook), which acts
-; on them: wakeups, signals, hangup (an NMI can interrupt the IRQ in the
-; middle of wakeup, so the NMI never calls it).
+; tty_nmi: bytes go between the chip and two rings (receive 256 bytes,
+; send 128), and only flags are raised. The 60 Hz IRQ calls tty_tick
+; (tty_irqhook), which acts on them: wakeups, signals, hangup (an NMI can
+; interrupt the IRQ in the middle of wakeup, so the NMI never calls it).
+;
+; RTS flow control: when the receive ring holds RXSTOP bytes the NMI turns
+; RTS off, and the other side stops sending (VICE stops reading its TCP
+; line; a modem with RTS/CTS on stops); when a reader has taken it down
+; below RXGO, rx_get turns it on again. The 6551 has no setting with RTS
+; off and the transmit interrupt on: meanwhile tty_tick sends, a byte a
+; jiffy (t_cmd says what the command register should be).
 ;
 ; Disk transfers are timed to the cycle: an NMI in one breaks it. The
 ; serial bus code calls tty_hold before each step; it turns the receive
@@ -40,10 +47,16 @@ ACIA_CTL  = $de03
 CMD_IDLE  = $09         ; DTR, receive IRQ on, RTS on, transmit IRQ off
 CMD_SEND  = $05         ; the same, and transmit IRQ on
 CMD_HOLD  = $03         ; receive IRQ off, RTS off, transmit IRQ off
+CMD_THR   = $01         ; DTR, receive IRQ on, RTS off, transmit IRQ off
+RXSTOP    = 200         ; receive ring this full: RTS off (56 bytes to spare)
+RXGO      = 50          ; and down to less than this: RTS on again
 CTL_SPEED = $1c         ; 8N1, internal clock, 9600 baud on a SwiftLink
 HOLDJ     = 3           ; jiffies a hold lasts after the last bus step
 LBMAX     = 79
-RMASK     = $7f         ; rings of 128 bytes
+RXMASK    = $ff         ; the receive ring: 256 bytes, ~0.27 s at 9600 baud
+                        ; (the KERNAL clears the screen in ~57 ms: a BBS
+                        ; picture starting with three clears needs ~170 ms)
+TXMASK    = $7f         ; the send ring: 128 bytes
 TXNEED    = 8           ; room one translated byte may need (ESC [ 2 5 ; 4 0 H)
 
 .export tty_boot, tty_init, tty_hold, tty_read, tty_write
@@ -515,7 +528,7 @@ mp_2:   .byte 0
 ; ---------------------------------------------------------------------
 ; under the KERNAL ROM
 .segment "TTYBSS"
-rx_buf:   .res 128
+rx_buf:   .res 256
 tx_buf:   .res 128
 lbuf:     .res LBMAX+1  ; the line being typed (cooked mode)
 rx_head:  .res 1        ; written by the NMI
@@ -537,6 +550,7 @@ tf_int:   .res 1
 tf_stp:   .res 1
 tf_hup:   .res 1
 t_px:     .res 1
+t_thr:    .res 1        ; 1: RTS is off, the receive ring is too full
 tty_end:
 
 .segment "HICODE"
@@ -586,11 +600,22 @@ tty_nmi:
         sta rx_buf,x
         inx
         txa
-        and #RMASK
+        and #RXMASK
         cmp rx_tail
         beq @tx             ; full: the byte is lost
         sta rx_head
-        lda #1
+        sec                 ; RXSTOP bytes in it: RTS off (a disk hold has
+        sbc rx_tail         ; it off already; its end asks t_cmd)
+        cmp #RXSTOP
+        bcc @w
+        ldx t_thr
+        bne @w
+        inc t_thr
+        ldx hold_cnt
+        bne @w
+        ldx #CMD_THR
+        stx ACIA_CMD
+@w:     lda #1
         sta tf_wake
 @tx:    lda tty_st
         and #$10            ; ready for the next byte to send
@@ -604,12 +629,12 @@ tty_nmi:
         sta ACIA_DATA
         inx
         txa
-        and #RMASK
+        and #TXMASK
         sta tx_tail
         lda #1              ; a writer may be waiting for room
         sta tf_wake
         bne @dcd
-@idle:  lda #CMD_IDLE       ; nothing left: transmit interrupt off
+@idle:  jsr t_cmd           ; nothing left: transmit interrupt off
         sta ACIA_CMD
 @dcd:   lda tty_st
         and #$20            ; carrier lost: hang up
@@ -639,13 +664,17 @@ tty_tick:
         beq @w
         dec hold_cnt
         bne @w
-        lda #CMD_IDLE
-        ldx tx_head
-        cpx tx_tail
-        beq @i
-        lda #CMD_SEND
-@i:     sta ACIA_CMD
-@w:     lda tf_wake
+        jsr t_cmd
+        sta ACIA_CMD
+@w:     lda t_thr           ; RTS off, so no transmit interrupt: a byte to
+        beq @w2             ; send goes from here, one a jiffy (tty_nmi
+        lda hold_cnt        ; sends when the chip is ready, and serves
+        bne @w2             ; anything else the chip has)
+        lda tx_head
+        cmp tx_tail
+        beq @w2
+        jsr tty_nmi
+@w2:    lda tf_wake
         beq @s1
         lda #0
         sta tf_wake
@@ -672,6 +701,22 @@ tty_tick:
         jmp hangup
 @r:     rts
 
+; t_cmd: A = the command register as things are now: RTS off while the
+; receive ring is too full (then no transmit interrupt: the 6551 has no
+; such setting), else the transmit interrupt on while there is something
+; to send. Keeps X and Y.
+t_cmd:  lda t_thr
+        bne @thr
+        lda tx_head
+        cmp tx_tail
+        beq @i
+        lda #CMD_SEND
+        rts
+@i:     lda #CMD_IDLE
+        rts
+@thr:   lda #CMD_THR
+        rts
+
 ; hangup: the carrier went: SIGHUP to every process of the serial line
 ; (init then starts a new login there), and forget what was typed
 hangup: ldx #MAXPROC-1
@@ -693,13 +738,18 @@ hangup: ldx #MAXPROC-1
         lda rx_head
         sta rx_tail
         lda #0
+        sta t_thr           ; (and the ring is empty: RTS on again)
         sta t_raw
         sta lb_len
         sta lb_rpos
         sta lb_ready
         sta i_esc
         sta o_esc
-        rts
+        lda hold_cnt
+        bne @r
+        jsr t_cmd
+        sta ACIA_CMD
+@r:     rts
 
 ; tty_mode: Y = 0 cooked, 1 raw, 2 binary (conmode with stdin on the serial
 ; line). Binary passes every byte both ways as it is (CTRL-C too, no LF
@@ -764,7 +814,7 @@ tty_rw: lda sb4
         beq @r
         lda hold_cnt
         bne @r              ; (tty_tick does it when the hold ends)
-        lda #CMD_SEND
+        jsr t_cmd           ; (RTS off: tty_tick sends)
         sta ACIA_CMD
 @r:     pla
         rts
@@ -902,9 +952,22 @@ rx_get: ldx rx_tail
         pha
         inx
         txa
-        and #RMASK
+        and #RXMASK
         sta rx_tail
-        pla
+        lda t_thr           ; RTS off and the ring down below RXGO: on
+        beq @p
+        lda rx_head
+        sec
+        sbc rx_tail
+        cmp #RXGO
+        bcs @p
+        lda #0
+        sta t_thr
+        lda hold_cnt
+        bne @p              ; (the end of the hold asks t_cmd)
+        jsr t_cmd
+        sta ACIA_CMD
+@p:     pla
         clc
         rts
 @e:     sec
@@ -1009,7 +1072,7 @@ tx_room:
         lda tx_tail
         clc
         sbc tx_head         ; tail - head - 1
-        and #RMASK
+        and #TXMASK
         cmp #TXNEED
         rts
 
@@ -1135,7 +1198,7 @@ tx_put: stx t_px
         sta tx_buf,x
         inx
         txa
-        and #RMASK
+        and #TXMASK
         sta tx_head
         ldx t_px
         rts

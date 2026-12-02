@@ -76,7 +76,7 @@ The SwiftLink pulls NMI. `tty_nmihook` reads the ACIA status, which releases the
 
 An NMI can interrupt the IRQ in the middle of `wakeup`. So `tty_nmi` only raises flags (`tf_wake`, `tf_int`, `tf_stp`, `tf_hup`), and `tty_tick`, from the IRQ, acts on them.
 
-The two 128-byte rings each have one producer and one consumer:
+Two rings, each with one producer and one consumer: the receive ring holds 256 bytes (about 0.27 s at 9600 baud, for a reader that is busy drawing), the send ring 128:
 
 | Ring | Filled by | Emptied by |
 |---|---|---|
@@ -84,6 +84,10 @@ The two 128-byte rings each have one producer and one consumer:
 | send | `tty_rw` (`tx_head`) | `tty_nmi` (`tx_tail`) |
 
 The transmit interrupt is on only while there is something to send.
+
+**RTS flow control.** When the receive ring holds 200 bytes (`RXSTOP`), `tty_nmi` turns RTS off (command register `$01`, `t_thr` = 1) and the other side stops sending. When a reader has taken it down below 50 (`RXGO`), `rx_get` turns RTS on again. The 56 bytes left are for what is already on its way. Under VICE this works with any peer, a BBS reached over telnet too: while RTS is off VICE doesn't read its TCP line, so the bytes wait there and TCP holds the sender back; none is lost. A real modem needs its RTS/CTS flow control on (Zimodem: `ATF0` or `AT&K3`); without it, bytes past the end of the ring are still lost. The 6551 has no setting with RTS off and the transmit interrupt on: meanwhile `tty_tick` sends, a byte a jiffy, by calling `tty_nmi`, which sends when the chip is ready. `t_cmd` gives the command register for the state of things (RTS off, sending, idle); every place that writes it uses that, so the end of a disk hold or a new write doesn't turn RTS back on too early. A hangup empties the ring and turns RTS on. This is how CCGMS's SwiftLink driver works too (stop at 200, go below 50).
+
+**Why the receive ring is 256 bytes.** Before RTS flow control nothing stopped the far end when the ring was full, and a modem without flow control still doesn't: a byte that comes in while the ring is full is lost. So the ring must hold everything that arrives while its reader is busy. At 9600 baud that is about 1 byte a millisecond. With 128 bytes (0.13 s) it was not enough: `screen -p` lost bytes, and rows of the pictures ran together. Each picture starts with up to four clears (`$93`), and the KERNAL takes ~57 ms for each, ~230 ms in all: ~220 bytes came in meanwhile. `screen` now clears the screen itself (~12 ms, `pclear` in `screen.s`). The 256-byte ring (0.27 s) leaves room for other slow work. It was still not enough: 25 CRs at the bottom row and then a picture sent without line ends, so the KERNAL scrolls (~30 ms a row) on every CR and on every second wrap; that is what RTS flow control is for. It costs no pool pages: it lives under the KERNAL ROM. 256 is also the most that 8-bit `rx_head`/`rx_tail` can index without more code in the NMI.
 
 ## Disk transfers: holds
 
