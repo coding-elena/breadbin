@@ -869,6 +869,27 @@ class ScreenPetscii(unittest.TestCase):
             time.sleep(0.5)
         self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 0)     # uppercase
         self.assertEqual(v.mem(0x0291, 0x0291)[0] & 0x80, 0)  # still unlocked
+        # CTRL-A with a shifted letter (C, K) does nothing; CTRL-A c clears
+        # the screen in the default colour with reverse off, and sends
+        # nothing on the line
+        peer.send("\x93Z")
+        wait_mem(0x0400, [0x9a])                      # Z, reverse, red
+        m = peer.mark()
+        v._cmd("keybuf \\x01\\xc3\\x01\\xcb")
+        v._cmd("x", wait=0.25)
+        time.sleep(3)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0] & 0x7f, 0x1a)   # still there
+        v._cmd("keybuf \\x01c")
+        v._cmd("x", wait=0.25)
+        wait_mem(0x0400, [0xa0])                      # screen's cursor, at home
+        self.assertEqual(v.mem(0x0286, 0x0286)[0] & 15, col0 & 15)
+        self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])     # reverse off
+        self.assertEqual({c & 15 for c in v.mem(0xd800, 0xdbe7)}, {col0 & 15})
+        self.assertEqual(set(v.mem(0x0401, 0x07e7)), {0x20})
+        peer.send("Y")                                # drawn plain at home
+        wait_mem(0x0400, [0x19])
+        self.assertEqual(v.mem(0xd800, 0xd800)[0] & 15, col0 & 15)
+        self.assertEqual(peer.text()[m:], "")
         v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
         v._cmd("x", wait=0.25)
         v.wait_for("[screen is terminating]")
@@ -887,9 +908,32 @@ class ScreenPetscii(unittest.TestCase):
         peer.accept()
         v.wait_shell()
         self.assertIn("usage: screen [-p] /dev/ttyS0", v.run("screen -x"))
+        col0 = v.mem(0x0286, 0x0286)[0] & 15
         v.type("screen /dev/ttyS0\n")
         v.wait_for("ANSI mode")
         time.sleep(1)
+        # CTRL-A c: a clear screen, attributes back to the defaults; then Y
+        # is drawn plain, in the default colour, at home
+        peer.send("\x1b[5;5H\x1b[31;7mX")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400 + 164, 0x0400 + 164)[0] < 0x80:
+            time.sleep(0.5)
+        m = peer.mark()
+        v._cmd("keybuf \\x01c")
+        v._cmd("x", wait=0.25)
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400 + 164, 0x0400 + 164)[0] != 0x20:
+            time.sleep(0.5)
+        self.assertEqual(set(v.mem(0x0401, 0x07e7)), {0x20})
+        self.assertEqual({c & 15 for c in v.mem(0xd800, 0xdbe7)}, {col0})
+        peer.send("Y")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] in (0x20, 0xa0):
+            time.sleep(0.5)
+        self.assertLess(v.mem(0x0400, 0x0400)[0], 0x80)
+        self.assertNotEqual(v.mem(0x0400, 0x0400)[0], 0x20)
+        self.assertEqual(v.mem(0xd800, 0xd800)[0] & 15, col0)
+        self.assertEqual(peer.text()[m:], "")
         # CTRL-A p: to PETSCII on a clear screen, C drawn at home by CHROUT
         peer.send("\x1b[10;5HAB\x01pC")
         deadline = time.time() + 60
@@ -898,6 +942,80 @@ class ScreenPetscii(unittest.TestCase):
         self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x03)
         row9 = 0x0400 + 40 * 9
         self.assertEqual(list(v.mem(row9 + 4, row9 + 5)), [0x20, 0x20])  # AB gone
+
+
+class ScreenPetsciiClears(unittest.TestCase):
+    """A BBS picture starts with several clears ($93), as Retrocampus'
+    gallery sends them: the KERNAL took ~57 ms for each, and at 9600 baud
+    the bytes behind four of them overflowed the receive ring and were lost
+    (rows of the picture ran together). screen -p clears the screen itself.
+    Run at normal speed: in warp mode the C64 always keeps up."""
+
+    def test_clears_lose_nothing(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrclr"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v._cmd("warp off")
+        self.assertIn("off", v._cmd("warp"))
+        v._cmd("x")
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(24)]
+        data = ("\x93\x93\r\x93\x8e\x92\r\x93" + "".join(rows)).encode("latin-1")
+        for i in range(0, len(data), 24):          # 9600 baud, as a modem sends
+            peer.conn.sendall(data[i:i + 24])
+            time.sleep(0.025)
+        want = [c - 0x40 if c >= 0x41 else c for c in "".join(rows).encode("latin-1")]
+        deadline = time.time() + 30
+        while time.time() < deadline and v.mem(0x0400 + 959, 0x0400 + 959) != want[-1:]:
+            time.sleep(0.5)
+        time.sleep(1)
+        got = v.mem(0x0400, 0x0400 + 959)
+        self.assertEqual(v.screen_lines()[:24], [r.lower() for r in rows])
+        self.assertEqual(got, want)
+        colour = v.mem(0x0286, 0x0286)[0] & 15
+        self.assertEqual([c & 15 for c in v.mem(0xdbc0, 0xdbe7)], [colour] * 40)  # cleared row 24
+
+
+class ScreenPetsciiWrap(unittest.TestCase):
+    """Retrocampus' logoff: 25 CRs at the bottom row, then a picture sent
+    without line ends, so the screen scrolls on every CR and on every
+    second wrap. The KERNAL's scroll (~30 ms a row) can't keep up at 9600
+    baud: the receive ring filled and bytes were lost. Now the kernel turns
+    RTS off when the ring is nearly full (VICE then stops reading its TCP
+    line) until screen has caught up. Sent all at once,
+    at normal speed: nothing may be lost."""
+
+    def test_wrapped_picture_loses_nothing(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrwrap"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v._cmd("warp off")
+        self.assertIn("off", v._cmd("warp"))
+        v._cmd("x")
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        n = 60
+        rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(n)]
+        peer.conn.sendall(("\r" * 25 + "".join(rows)).encode("latin-1"))
+        last = rows[-1].lower()
+        deadline = time.time() + 60
+        while time.time() < deadline and last not in v.screen_lines():
+            time.sleep(0.5)
+        time.sleep(1)
+        lines = v.screen_lines()
+        self.assertIn(last, lines)
+        end = lines.index(last)
+        self.assertGreaterEqual(end, 21)        # (the rest: the rows wrapped into)
+        self.assertEqual(lines[:end + 1], [r.lower() for r in rows[n - 1 - end:]])
 
 
 class ScreenWithLogin(unittest.TestCase):

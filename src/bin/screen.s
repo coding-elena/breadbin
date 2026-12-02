@@ -7,7 +7,9 @@
 ;                          C64 sends them; any further arguments are ignored
 ;
 ; Keys: CTRL-A k quits, CTRL-A h hangs up the modem (and stays connected),
-; CTRL-A CTRL-A sends a CTRL-A. CLR/HOME is the prefix too.
+; CTRL-A c clears the screen and puts the default colour back with reverse
+; off, CTRL-A CTRL-A sends a CTRL-A. The letters are lowercase only (SHIFT
+; does nothing). CLR/HOME is the prefix too.
 ;
 ; One process does both ends. A console read waits for a key, so the keys
 ; are not read through the kernel: screen looks at the KERNAL keyboard
@@ -48,6 +50,7 @@
 ;              and DEL, line links. Quote and insert mode are switched off
 ;              after every byte, as C64 terminal programs (CCGMS) do: a
 ;              control code always acts, even after a " or an INST.
+;              $93 (clear) is done here, not by CHROUT (see pclear).
 ;              Case changes are allowed:
 ;              $0E/$8E from the line and SHIFT+C= on the keyboard (the
 ;              charset is unlocked; $08/$09, lock and unlock, are
@@ -349,15 +352,19 @@ dokey:  ldx prefix
         beq @ca
         cmp #$13
         beq @ca
-        and #$7f            ; k or K
-        cmp #'K'            ; (PETSCII: unshifted k is $4B)
+        ; the letters are lowercase only: unshifted, PETSCII $41-$5A ('A'-'Z'
+        ; here); SHIFT gives $C1-$DA, which does nothing
+        cmp #'K'            ; k: quit
         bne @h
         jmp quit
-@h:     cmp #'H'            ; hang up, stay in screen
-        bne @r
+@h:     cmp #'H'            ; h: hang up, stay in screen
+        bne @cl
         bit TTY_ON          ; a modem line only (bit 6 -> V): on any other
         bvc @r              ; line there is nothing to hang up
         jmp hangup
+@cl:    cmp #'C'            ; c: clear the screen
+        bne @r
+        jmp clrkey
 @ca:    lda #$01
         jmp put1
 @tr:    ldx pmode           ; -p: as the C64 sends it
@@ -580,7 +587,9 @@ pfeed:  ldx pe              ; ESC pending: is it ESC [ ?
 @r:     rts
 
 ; pchr: A -> CHROUT
-pchr:   php                 ; no other process draws in the middle
+pchr:   cmp #$93            ; clear: done here, see pclear
+        beq pclear
+        php                 ; no other process draws in the middle
         sei
         jsr CHROUT
         lda #0              ; quote and insert mode off after every byte,
@@ -589,8 +598,69 @@ pchr:   php                 ; no other process draws in the middle
         plp                 ; characters
         rts
 
+; pclear: $93 from the line, without CHROUT. The KERNAL clears a row at a
+; time and the colour cell by cell, ~57 ms a screen; BBS pictures start
+; with up to four clears ({clr} cr {clr} ...), and at 9600 baud that is
+; more than the receive ring holds while screen is busy: the bytes after
+; them were lost. This is ~12 ms and leaves what the
+; KERNAL leaves: spaces in the current colour, every row a line of its
+; own, the cursor at home.
+pclear: php
+        sei
+        ldy KV_CLR
+        ldx #250
+@l:     lda #' '
+        sta SCR-1,x
+        sta SCR+249,x
+        sta SCR+499,x
+        sta SCR+749,x
+        tya
+        sta COLR-1,x
+        sta COLR+249,x
+        sta COLR+499,x
+        sta COLR+749,x
+        dex
+        bne @l
+        jsr links
+        ldx #0
+        ldy #0
+        clc
+        jsr PLOT
+        plp
+        rts
+
+; links: every row a line of its own (the KERNAL's line link table)
+links:  ldx #24
+@l:     lda rowhi,x
+        ora #$80
+        sta KV_LDTB1,x
+        dex
+        bpl @l
+        rts
+
 ; ---------------------------------------------------------------------
 ; the switch between the modes
+
+; clrkey: CTRL-A c, a clear screen in the starting colour with reverse off
+; (in ANSI mode all attributes, as ESC c resets them). Only the display:
+; nothing goes on the line. Our cursor first: it would put its old cell
+; back on the cleared screen.
+clrkey: jsr cur_hide
+        lda savcol          ; the colour at the start, as quit puts back
+        and #15             ; (defcol may be one the line left on when it
+        sta defcol          ; switched to ANSI)
+        lda mode
+        beq @pet
+        jsr reset
+        jsr clr_all
+        jmp home
+@pet:   lda defcol
+        sta KV_CLR
+        lda #0
+        sta KV_RVS
+        sta KV_QTSW
+        sta KV_INSRT
+        jmp pclear
 
 ; switch: Ctrl-A p
 switch: lda mode
@@ -614,12 +684,7 @@ enter_pet:
         sta KV_QTSW
         sta KV_INSRT
         sta KV_LOCK
-        ldx #24
-@l:     lda rowhi,x
-        ora #$80
-        sta KV_LDTB1,x
-        dex
-        bpl @l
+        jsr links
         ldx row
         ldy cx
         clc
@@ -1591,7 +1656,7 @@ ktab:   .byte $91, $11, $1d, $9d    ; CRSR up down right left
 ltab:   .byte "ABCD"
 s_welcome: .byte "Welcome to screen.", 10, "Connecting to ", 0
 s_dots: .byte "...", 10, 0
-s_help: .byte "Ctrl-A: k)quit h)hangup Ctrl-A)Ctrl-A", 10, 0
+s_help: .byte "C-a: k)quit h)hangup c)clear C-a)C-a", 10, 0  ; at most 39 wide
 s_ansi: .byte "ANSI mode", 10, 10, 0
 s_pet:  .byte "PETSCII mode", 10, 10, 0
 s_bye:  .byte 12, "[screen is terminating]", 10, 0

@@ -58,10 +58,10 @@ Reachable only with `$01 = $35` and interrupts off.
 | `$EB40`–`$EBC3` | 132 B | `P_NAME`: process names (12 × 11 B) |
 | `$EBC4`–`$EBFF` | 60 B | free |
 | `$EC00`–`$EE20` | 545 B | **HICODE**: swap code (`swap.s`) |
-| `$EE21`–`$F292` | 1138 B | **HICODE**: ttyS0 driver, line discipline, ANSI translation |
-| `$F289`–`$F31D` | 149 B | **HIBSS**: swap state |
-| `$F31E`–`$F480` | 355 B | **TTYBSS**: serial rings, line buffer, line state |
-| `$F481`–`$FEFF` | ~2.6 KB | free (end of the HI region in `kernel.cfg`) |
+| `$EE21`–`$F340` | 1312 B | **HICODE**: ttyS0 driver, line discipline, ANSI translation |
+| `$F341`–`$F3D5` | 149 B | **HIBSS**: swap state |
+| `$F3D6`–`$F5B9` | 484 B | **TTYBSS**: serial rings, line buffer, line state |
+| `$F5BA`–`$FEFF` | ~2.3 KB | free (end of the HI region in `kernel.cfg`) |
 | `$FF00`–`$FFF9` | | not used |
 | `$FFFA`–`$FFFF` | | NMI (`$FFFA`) and IRQ (`$FFFE`) vectors for when the ROM is out (set in `main.s`) |
 
@@ -73,8 +73,8 @@ Reachable only with `$01 = $35` and interrupts off.
 | LOWCODE | `$0334`–`$03FE` | 203 / 204 B | `tty_nmihook` `$0334`, `tty_sigchk` `$0378`, `tty_chrhook` `$038C`, `tty_wrhook` `$03BB`, `tty_cmhook` `$03C5` |
 | INIT | `$4E36`–`$4F5A` | 293 B | `tty_boot` `$4E36`, `tty_init` `$4E4D`, `modem_probe` `$4EAA` |
 | JTCODE | `$CFA8`–`$CFFB` | 84 / 88 B | `tcall` `$CFA8`, `tty_hold` `$CFBF`, `tty_write` `$CFD1`, `tty_read` `$CFD4` |
-| HICODE | `$EE21`–`$F2D4` | 1204 B | `tty_nmi` `$EE21`, `tty_tick` `$EED3`, `hangup` `$EF2D`, `tty_mode` `$EF6B`, `raw_alive` `$EFA1`, `tty_rw` `$EFC2`, `tty_rd` `$EFE7`, `rx_get` `$F0F6`, `in_map` `$F10E`, `tty_wr` `$F176`, `tx_room` `$F1C2`, `out_byte` `$F1CE`, `put_dec1` `$F274`, `put_str` `$F291`, `tx_put` `$F29D`, `strs` `$F2B1`–`$F2CC`, `esc_in`/`esc_out` `$F2CD`–`$F2D4` |
-| TTYBSS | `$F31E`–`$F480` | 355 B | `rx_buf` `$F31E` (128), `tx_buf` `$F39E` (128), `lbuf` `$F41E` (80), `rx_head`/`rx_tail`/`tx_head`/`tx_tail` `$F46E`–`$F471`, `lb_len`/`lb_rpos`/`lb_ready` `$F472`–`$F474`, `t_raw` `$F475` (2 = binary), `t_rawpid` `$F476`, `i_esc` `$F477`, `i_cr` `$F478`, `o_esc` `$F479`, `o_row` `$F47A`, `t_dcd` `$F47B`, `tf_wake`/`tf_int`/`tf_stp`/`tf_hup` `$F47C`–`$F47F`, `t_px` `$F480` |
+| HICODE | `$EE21`–`$F340` | 1312 B | `tty_nmi` `$EE21`, `tty_tick` `$EEEE`, `t_cmd` `$EF54`, `hangup` `$EF6A`, `tty_mode` `$EFB6`, `raw_alive` `$EFEC`, `tty_rw` `$F00D`, `tty_rd` `$F033`, `rx_get` `$F142`, `in_map` `$F17A`, `tty_wr` `$F1E2`, `tx_room` `$F22E`, `out_byte` `$F23A`, `put_dec1` `$F2E0`, `put_str` `$F2FD`, `tx_put` `$F309`, `strs` `$F31D`–`$F338`, `esc_in`/`esc_out` `$F339`–`$F340` |
+| TTYBSS | `$F3D6`–`$F5B9` | 484 B | `rx_buf` `$F3D6` (256), `tx_buf` `$F4D6` (128), `lbuf` `$F556` (80), `rx_head`/`rx_tail`/`tx_head`/`tx_tail` `$F5A6`–`$F5A9`, `lb_len`/`lb_rpos`/`lb_ready` `$F5AA`–`$F5AC`, `t_raw` `$F5AD` (2 = binary), `t_rawpid` `$F5AE`, `i_esc` `$F5AF`, `i_cr` `$F5B0`, `o_esc` `$F5B1`, `o_row` `$F5B2`, `t_dcd` `$F5B3`, `tf_wake`/`tf_int`/`tf_stp`/`tf_hup` `$F5B4`–`$F5B7`, `t_px` `$F5B8`, `t_thr` `$F5B9` (1 = RTS off) |
 | I/O | `$DE00`–`$DE03` | | ACIA data, status, command, control |
 
 In kernel RAM the driver has only its 3-byte `jsr` hooks: `main.s` (`nmi_handler`), `proc.s` (IRQ, `sigint_fg` loop), `file.s` (open, `isatty`, read, write), `con.s` (`sys_conmode`), and `tty_hold` calls in `iec.s` and `blk.s`.
