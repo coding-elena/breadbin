@@ -10,6 +10,8 @@ TTY_ON = $02A7
 
 ; C128 MMU version register: reads $20 on a C128, anything else on a C64
 C128_ID = $d50b
+C128_VICII856x = $d03f
+C128_ROMSIGNATURE = $fff0  ; C128 Kernal Signature: "CBM 128"
 
 .segment "CODE"
 start:
@@ -17,7 +19,17 @@ start:
         lda C128_ID
         ldx #0
         cmp #$20
+        beq @is128
+        ;lda C128_VICII856x  ; --- C128 on C64 Mode
+        ;cmp #$ff
+        ;beq @not128
+        lda C128_ROMSIGNATURE
+        cmp #$43        ; first character ('C' = $43)
         bne @not128
+        lda C128_ROMSIGNATURE + 6
+        cmp #$38        ; last character ('8' = $38)
+        bne @not128
+@is128:        
         inx
 @not128:
         stx is128
