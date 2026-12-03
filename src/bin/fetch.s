@@ -1,9 +1,13 @@
-; fetch: get the root page of a web server on port 80
+; fetch: get a page of a web server on port 80, or 443 for https
 ;
-;   fetch <address>        GET / from <address>, the page goes to stdout
+;   fetch [http[s]://]<address>[/page]
+;                          GET /page (or /) from <address>, the page goes
+;                          to stdout
 ;
 ; The network is the Hayes modem line (wifitcpser/tcpser or a real modem) on
-; /dev/ttyS0, as for screen: fetch dials ATDT <address>:80, waits for
+; /dev/ttyS0, as for screen: fetch dials ATDT"<address>:80" (for https
+; ATDS"<address>:443": the modem does the TLS, as Zimodem and wifitcpser
+; do; the quotes keep the T or S out of the address), waits for
 ; CONNECT, sends a minimal HTTP/1.0 request and copies what comes back
 ; to stdout, as it is (headers included), until the modem reports
 ; NO CARRIER (the server closed the connection). The NO CARRIER itself
@@ -28,6 +32,7 @@ STEP   = 5              ; jiffies slept when the line has nothing
 DIAL_TICKS = 600        ; 600 * STEP jiffies: about 60 s to connect
 IDLE_TICKS = 300        ; about 30 s of silence after the last data
 MAXLEN = 60             ; longest address
+MAXARG = 200            ; longest address and page
 
 .macro setr0 lbl
         lda #<lbl
@@ -57,9 +62,12 @@ start:  lda argc
         jsr argn
         sta ptr
         stx ptr+1
+        jsr scheme
         ldy #0              ; its length: 1 to MAXLEN
 @len:   lda (ptr),y
         beq @end
+        cmp #'/'
+        beq @end            ; the page starts here
         iny
         cpy #MAXLEN+1
         bcc @len
@@ -67,6 +75,16 @@ start:  lda argc
 @end:   tya
         beq @use            ; empty
         sty alen
+@pl:    lda (ptr),y         ; the page's length: the rest (0: none given)
+        beq @pe
+        iny
+        cpy #MAXARG+1
+        bcc @pl
+        bcs @use            ; too long
+@pe:    tya
+        sec
+        sbc alen
+        sta plen
         bit TTY_ON          ; a modem line only (bit 6 -> V)
         bvs @modem
         lda #<s_nomodem
@@ -88,33 +106,36 @@ start:  lda argc
         bcs @err            ; EBUSY: another program has it
         jsr drain           ; what is left in the ring is not an answer
 
-; --- dial: ATDT <address>:80 CR
-        lda #'A'
-        sta cmd
-        lda #'T'
-        sta cmd+1
-        lda #'D'
-        sta cmd+2
-        lda #'T'
+; --- dial: ATDT"<address>:80" CR, or ATDS"<address>:443" CR
+        ldy #4
+@pf:    lda s_dial,y
+        sta cmd,y
+        dey
+        bpl @pf
+        lda secure
+        beq @hh
+        lda #'S'
         sta cmd+3
-        ldy #0
+@hh:    ldy #0
 @cp:    lda (ptr),y
-        sta cmd+4,y
+        sta cmd+5,y
         iny
         cpy alen
         bne @cp
-        lda #':'
-        sta cmd+4,y
-        lda #'8'
-        sta cmd+5,y
-        lda #'0'
-        sta cmd+6,y
-        lda #13
-        sta cmd+7,y
         tya
         clc
-        adc #8
+        adc #5
         tax
+        ldy #0
+        lda secure
+        beq @sf
+        ldy #s_443 - s_80
+@sf:    lda s_80,y
+        sta cmd,x
+        inx
+        iny
+        cmp #13
+        bne @sf
         lda #<cmd
         ldy #>cmd
         jsr putp
@@ -188,6 +209,23 @@ start:  lda argc
 @conn:  lda #<s_get
         ldy #>s_get
         ldx #s_get_n
+        jsr putp
+        ldx plen
+        bne @page
+        lda #<s_slash       ; no page: the root one
+        ldy #>s_slash
+        inx
+        bne @sp
+@page:  ldy ptr+1
+        lda ptr
+        clc
+        adc alen
+        bcc @sp
+        iny
+@sp:    jsr putp
+        lda #<s_host
+        ldy #>s_host
+        ldx #s_host_n
         jsr putp
         lda ptr
         ldy ptr+1
@@ -363,6 +401,40 @@ tick:   lda tmolo
 @out:   sec
         rts
 
+; scheme: skip http:// or https:// at ptr; secure = 1 for https
+scheme: lda #0
+        sta secure
+        tay
+@a:     lda (ptr),y
+        cmp s_http,y
+        bne @no
+        iny
+        cpy #4
+        bne @a
+        lda (ptr),y
+        cmp #'s'
+        bne @b
+        inc secure
+        iny
+@b:     ldx #0
+@c:     lda (ptr),y
+        cmp s_css,x
+        bne @no
+        iny
+        inx
+        cpx #3
+        bne @c
+        tya
+        clc
+        adc ptr
+        sta ptr
+        bcc @r
+        inc ptr+1
+@r:     rts
+@no:    lda #0
+        sta secure
+        rts
+
 ; putp: X bytes at A/Y -> the line
 putp:   sta r0
         sty r0+1
@@ -393,13 +465,21 @@ s_dev:  .byte "/dev/ttyS0", 0
 s_nl:   .byte 10
 pat:    .byte "NO CARRIER"
 PATLEN = * - pat
-s_get:  .byte "GET / HTTP/1.0", 13, 10, "Host: "
+s_get:  .byte "GET "
 s_get_n = * - s_get
-s_end:  .byte 13, 10, "Connection: close", 13, 10, 13, 10
+s_slash: .byte "/"
+s_host: .byte " HTTP/1.0", 13, 10, "Host: "
+s_host_n = * - s_host
+s_end:  .byte 13, 10, "User-Agent: breadbin", 13, 10, "Connection: close", 13, 10, 13, 10
 s_end_n = * - s_end
+s_dial: .byte "ATDT", $22
+s_80:   .byte ":80", $22, 13
+s_443:  .byte ":443", $22, 13
+s_http: .byte "http"
+s_css:  .byte "://"
 s_esc:  .byte "+++"
 s_ath:  .byte "ATH", 13
-s_usage: .byte "usage: fetch <address>", 10, 0
+s_usage: .byte "usage: fetch [http[s]://]<address>[/page]", 10, 0
 s_nomodem: .byte "fetch: no modem on /dev/ttyS0", 10, 0
 s_line: .byte "fetch: the line failed", 10, 0
 s_nocon: .byte "fetch: connection failed", 10, 0
@@ -407,9 +487,11 @@ s_notime: .byte "fetch: timed out", 10, 0
 
 .segment "BSS"
 ibuf:   .res BUFSZ
-cmd:    .res MAXLEN+8
+cmd:    .res MAXLEN+11
 fd:     .res 1
 alen:   .res 1          ; length of the address
+secure: .res 1          ; 1 = https
+plen:   .res 1          ; length of the page, with its /
 n:      .res 1          ; bytes read while dialing
 tot:    .res 1          ; bytes in ibuf while receiving
 m:      .res 1          ; bytes of "NO CARRIER" matched at the end
