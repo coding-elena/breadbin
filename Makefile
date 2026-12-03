@@ -12,7 +12,7 @@ ROOTSRC := $(shell find rootfs -type f)
 .SECONDARY:
 all: $(BUILD)/breadbin.d64 $(BUILD)/breadbin.d81
 
-$(BUILD)/k/%.o: src/kernel/%.s src/kernel/k.inc include/breadbin.inc
+$(BUILD)/k/%.o: src/kernel/%.s src/kernel/k.inc include/breadbin.inc include/version.inc
 	@mkdir -p $(dir $@)
 	ca65 -g -I src/kernel $< -o $@
 
@@ -27,7 +27,7 @@ $(LIBOBJ): $(patsubst src/lib/%.s,$(BUILD)/lib/%.o,$(LIBSRC))
 	rm -f $@
 	ar65 a $@ $^
 
-$(BUILD)/p/%.o: src/bin/%.s include/breadbin.inc
+$(BUILD)/p/%.o: src/bin/%.s include/breadbin.inc include/version.inc
 	@mkdir -p $(dir $@)
 	ca65 -g $< -o $@
 

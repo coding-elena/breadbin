@@ -1,16 +1,17 @@
 ; Breadbin kernel: boot stub, init, panic
 .include "k.inc"
+.include "../../include/version.inc"
 
 .import __CODE_LOAD__, __CODE_RUN__, __CODE_SIZE__, __RODATA_SIZE__, __DATA_SIZE__
 .import __JUMPTAB_LOAD__, __JUMPTAB_RUN__, __BSS_RUN__, __BSS_SIZE__, __ZP_SIZE__
 .import __HICODE_LOAD__, __HICODE_RUN__, __HICODE_SIZE__, __HIBSS_RUN__, __HIBSS_SIZE__
-.import __HI_START__, __TTYBSS_RUN__, __TTYBSS_SIZE__
+.import __HI_START__, __RING_START__, __TTYBSS_RUN__, __TTYBSS_SIZE__
 ; the swap code sits under the KERNAL ROM after the process tables, clear
 ; of the CPU vectors, and its tables are cleared with an 8-bit index
 .assert P_NAME + MAXPROC*NAMELEN <= __HI_START__, lderror, "HI overlaps the process tables"
-.assert __HICODE_RUN__ + __HICODE_SIZE__ + __HIBSS_SIZE__ + 255 < $FF00, lderror, "HI too big"
+.assert __HICODE_RUN__ + __HICODE_SIZE__ + __HIBSS_SIZE__ + 255 < __RING_START__, lderror, "HI too big"
 .assert __HIBSS_SIZE__ < 256, lderror, "HIBSS over 255 bytes"
-.assert __TTYBSS_RUN__ + __TTYBSS_SIZE__ <= $FF00, lderror, "TTYBSS too big"
+.assert __TTYBSS_RUN__ + __TTYBSS_SIZE__ <= __RING_START__, lderror, "TTYBSS too big"
 
 .segment "ZEROPAGE"
 cur:          .res 1    ; current process slot, $FF = none
@@ -86,7 +87,7 @@ stub_copy:                  ; copy X pages ($fb) -> ($fd)
 
 ; ---------------------------------------------------------------------
 .segment "INIT"
-banner: .byte "breadbin 0.9.2", 10
+banner: .byte "breadbin ", BB_VERSION, 10
         .byte "unix-like os by kpatronas@gmail.com", 10, 0
 s_mem:  .byte "memory: ", 0
 s_kb:   .byte " pages free", 10, 0

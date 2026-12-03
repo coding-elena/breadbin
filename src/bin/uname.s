@@ -1,5 +1,6 @@
 ; uname: system name
 .include "../../include/breadbin.inc"
+.include "../../include/version.inc"
 .import print, argn
 .importzp lp1
 .segment "CODE"
@@ -20,4 +21,4 @@
         jmp print
 .segment "RODATA"
 sys: .byte "breadbin", 10, 0
-all: .byte "breadbin c64 0.9.2 6510 commodore-64", 10, 0
+all: .byte "breadbin c64 ", BB_VERSION, " 6510 commodore-64", 10, 0
