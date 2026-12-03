@@ -1,5 +1,6 @@
 ; fastfetch: two-column dynamic system info for c64 breadbin
 .include "../../include/breadbin.inc"
+.include "../../include/version.inc"
 .import print, newline, print_dec, print_dec_w, pw_find_uid, pw_name
 .importzp lp1
 
@@ -8,34 +9,39 @@
 ; Check the link map if LOWDATA ever gets another variable before it.
 TTY_ON = $02A7
 
-; C128 MMU version register: reads $20 on a C128, anything else on a C64
-C128_ID = $d50b
-C128_VICII856x = $d03f
-C128_ROMSIGNATURE = $fff0  ; C128 Kernal Signature: "CBM 128"
+; C128 keyboard register (VIC-IIe): its low 3 bits keep what is written, in
+; C64 mode too (the MMU and the C128 KERNAL are hidden there). A C64 has no
+; register here: it always reads $FF
+C128_KBD = $d02f
+
+VIC_CTRL1  = $d011              ; bit 7: bit 8 of the raster line
+VIC_RASTER = $d012
+PAL_LINE   = 288                ; PAL has lines up to 311, NTSC up to 262
+VIDEO_WAIT = 12                 ; jiffies to look for it (about 10 frames)
 
 .segment "CODE"
 start:
         ; --- Machine: C128 or C64 ---
-        lda C128_ID
         ldx #0
-        cmp #$20
-        beq @is128
-        ;lda C128_VICII856x  ; --- C128 on C64 Mode
-        ;cmp #$ff
-        ;beq @not128
-        lda C128_ROMSIGNATURE
-        cmp #$43        ; first character ('C' = $43)
+        php
+        sei                     ; (nothing else may touch it meanwhile)
+        ldy C128_KBD
+        lda #$f8
+        sta C128_KBD
+        lda C128_KBD
+        sty C128_KBD            ; as it was
+        plp
+        cmp #$f8
         bne @not128
-        lda C128_ROMSIGNATURE + 6
-        cmp #$38        ; last character ('8' = $38)
-        bne @not128
-@is128:        
         inx
 @not128:
         stx is128
 
         ; --- CPU / accelerator detection ---
         jsr detect_cpu
+
+        ; --- Video standard ---
+        jsr detect_video
 
         ; 1. Pre-gather dynamic system data into variables/buffers
 
@@ -216,7 +222,14 @@ print_shell:
 print_res:
         lda #<s_res
         ldx #>s_res
-        jmp print
+        jsr print
+        lda #<s_ntsc
+        ldx #>s_ntsc
+        ldy is_pal
+        beq @p
+        lda #<s_pal
+        ldx #>s_pal
+@p:     jmp print
 
 print_theme:
         lda #<s_theme
@@ -263,6 +276,32 @@ print_cpu:
         lda #<s_mhz
         ldx #>s_mhz
         jmp print
+
+; is_pal = 1 if the raster gets to PAL_LINE within VIDEO_WAIT jiffies, else 0.
+; (The KERNAL's own flag, $02A6, is not set by the first ROM revision.)
+detect_video:
+        lda #0
+        sta is_pal
+        jsr SYS_TIME            ; A = low byte of the jiffies
+        sta video_t
+@look:  php
+        sei                     ; the two halves must be of the same line
+        lda VIC_CTRL1
+        ldx VIC_RASTER
+        and VIC_CTRL1           ; bit 7 set before and after
+        plp
+        and #$80
+        beq @next
+        cpx #<PAL_LINE
+        bcs @pal
+@next:  jsr SYS_TIME
+        sec
+        sbc video_t
+        cmp #VIDEO_WAIT
+        bcc @look
+        rts
+@pal:   inc is_pal
+        rts
 
 ; Determine the CPU family and configured clock without measuring time.
 ; cpu_type: 0=C64, 1=C128 slow, 2=C128 fast, 3=U64, 4=U64E/Elite-II.
@@ -587,13 +626,15 @@ handlers:
         .word print_mem_str, print_serial, print_reu_str
 
 s_at_host:    .byte "@breadbin", 0
-s_os:         .byte "OS: breadbin 0.9.2", 0
-s_kernel:     .byte "Kern: 6.2-breadbin", 0
+s_os:         .byte "OS: breadbin ", BB_VERSION, 0
+s_kernel:     .byte "Kern: ", KERNEL_VERSION, "-breadbin", 0
 s_up_prefix:  .byte "Uptime: ", 0
 s_hours_mins: .byte "h ", 0
 s_mins_suffix:.byte "m", 0
-s_shell:      .byte "Shell: sh 5.2", 0
+s_shell:      .byte "Shell: sh ", SH_VERSION, 0
 s_res:        .byte "Res: 40x25", 0
+s_pal:        .byte " PAL", 0
+s_ntsc:       .byte " NTSC", 0
 s_theme:      .byte "Theme: ", 0
 s_theme_default:.byte "green", 0
 p_theme:      .byte "/etc/theme", 0
@@ -620,6 +661,8 @@ s_geo_prefix: .byte "GeoRAM: ", 0
 .segment "BSS"
 uid:         .res 1
 is128:       .res 1
+is_pal:      .res 1
+video_t:     .res 1
 cpu_type:    .res 1
 cpu_mhz:     .res 1
 is_u64:      .res 1
