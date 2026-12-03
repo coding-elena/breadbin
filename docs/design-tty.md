@@ -11,8 +11,9 @@ Kernel RAM (`$8500-$CEFF`) has about 34 free bytes, and kernel zero page none: v
 | Kernel RAM | 33 bytes | 12 `jsr` hooks (one replaces an instruction of the same size), nothing else |
 | `LOWDATA`: `$02A7-$02FF` (unused by the KERNAL) | ≤ 89 bytes | variables, `tty_of`, `tty_irqhook`, `tty_athook`, `tty_rdhook` |
 | `LOWCODE`: `$0334-$03FF` (the cassette buffer; Breadbin never uses tape) | ≤ 204 bytes | the other hooks |
-| `JTCODE`: the end of the `$CF00` jump table page | ≤ 88 bytes (87 used) | `tcall`, `tty_hold`, `tty_read`/`tty_write` |
-| `HICODE` / `TTYBSS` (under the KERNAL ROM) | ~1.6 KB + 355 bytes | the driver, the rings, the line discipline, the ANSI translation |
+| `JTCODE`: the end of the `$CF00` jump table page | ≤ 88 bytes (84 used) | `tcall`, `tty_hold`, `tty_read`/`tty_write` |
+| `HICODE` / `TTYBSS` (under the KERNAL ROM) | ~1.3 KB + 228 bytes | the driver, the send ring, the line discipline, the ANSI translation |
+| `RXRING` (`$FE00`–`$FEFF`, under the KERNAL ROM) | 256 bytes | the receive ring, page-aligned |
 
 `LOWCODE` and `LOWDATA` are copied down by `tty_boot` before kmain sets the NMI vector. `JTCODE` is copied up with the jump table page. `HICODE` is copied with the swap code.
 

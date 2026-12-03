@@ -13,8 +13,9 @@
 ;   LOWCODE  $0334-$03FF  the cassette buffer: the hooks
 ;   LOWDATA  $02A7-$02FF  unused by the KERNAL: variables, more hooks
 ;   JTCODE   the end of the $CF00 jump table page: tcall, tty_hold, read/write
-;   HICODE / TTYBSS  under the KERNAL ROM: the driver, the rings, the line
-;            discipline and the ANSI translation, called with tcall
+;   HICODE / TTYBSS  under the KERNAL ROM: the driver, the send ring, the
+;            line discipline and the ANSI translation, called with tcall
+;   RXRING   $FE00-$FEFF  under the KERNAL ROM: the receive ring
 ;
 ; The NMI handler (main.s) calls tty_nmihook, which serves the ACIA through
 ; tty_nmi: bytes go between the chip and two rings (receive 256 bytes,
@@ -53,9 +54,6 @@ RXGO      = 50          ; and down to less than this: RTS on again
 CTL_SPEED = $1c         ; 8N1, internal clock, 9600 baud on a SwiftLink
 HOLDJ     = 3           ; jiffies a hold lasts after the last bus step
 LBMAX     = 79
-RXMASK    = $ff         ; the receive ring: 256 bytes, ~0.27 s at 9600 baud
-                        ; (the KERNAL clears the screen in ~57 ms: a BBS
-                        ; picture starting with three clears needs ~170 ms)
 TXMASK    = $7f         ; the send ring: 128 bytes
 TXNEED    = 8           ; room one translated byte may need (ESC [ 2 5 ; 4 0 H)
 
@@ -527,8 +525,15 @@ mp_2:   .byte 0
 
 ; ---------------------------------------------------------------------
 ; under the KERNAL ROM
-.segment "TTYBSS"
+; the receive ring: 256 bytes, ~0.27 s at 9600 baud (the KERNAL clears the
+; screen in ~57 ms: a BBS picture starting with three clears needs ~170 ms).
+; 8-bit rx_head and rx_tail wrap by themselves; a page of its own, so that
+; lda rx_buf,x never crosses one
+.segment "RXRING"
 rx_buf:   .res 256
+.assert <rx_buf = 0, lderror, "rx_buf not page-aligned"
+
+.segment "TTYBSS"
 tx_buf:   .res 128
 lbuf:     .res LBMAX+1  ; the line being typed (cooked mode)
 rx_head:  .res 1        ; written by the NMI
@@ -600,7 +605,6 @@ tty_nmi:
         sta rx_buf,x
         inx
         txa
-        and #RXMASK
         cmp rx_tail
         beq @tx             ; full: the byte is lost
         sta rx_head
@@ -950,10 +954,7 @@ rx_get: ldx rx_tail
         beq @e
         lda rx_buf,x
         pha
-        inx
-        txa
-        and #RXMASK
-        sta rx_tail
+        inc rx_tail         ; (wraps at 256)
         lda t_thr           ; RTS off and the ring down below RXGO: on
         beq @p
         lda rx_head
