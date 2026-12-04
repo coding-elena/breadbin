@@ -1,0 +1,239 @@
+# lmb, the line mode browser
+
+`lmb` is a text web browser for Breadbin, in the spirit of CERN's Line Mode Browser (1991). It shows a web page as plain text wrapped at 39 columns, numbers its links, and lets you follow them by typing their number. It reaches the web through a Hayes modem on the serial line (wifitcpser, Zimodem or a real WiFi modem), the same way `fetch` does.
+
+## Contents
+
+- [Usage](#usage)
+- [What a page looks like](#what-a-page-looks-like)
+- [Search boxes](#search-boxes)
+- [Features and limits](#features-and-limits)
+- [Memory usage](#memory-usage)
+- [Code structure](#code-structure)
+
+## Usage
+
+```
+lmb [http[s]://]<address>[/page]
+```
+
+```
+lmb frogfind.com
+lmb https://protoweb.org/
+lmb example.com/d/intro.html | more
+lmb example.com > /tmp/page.txt
+```
+
+With no scheme, `http://` is assumed. A modem must have answered `AT` at boot (bit 6 of `$02A7`), otherwise lmb says `no modem on /dev/ttyS0` and exits.
+
+### On the console
+
+The screen is cleared, the address is shown on the top row while the page loads, then the page title replaces it in a reverse bar. After each screenful (23 lines, title included) lmb stops and asks:
+
+```
+#, url, Back, Quit, <RETURN>:        (in the middle of a page)
+[End] #, url, Back, Quit:            (at the end)
+```
+
+| You type | lmb does |
+|---|---|
+| RETURN | the next screenful |
+| a number `n` | follows link `n` (a search box asks for words first) |
+| `B` | back to the previous page (up to 32 pages back) |
+| `H` | home: the first page lmb opened |
+| `L` | lists the links as `[n] url` |
+| `T` | top: loads this page again from the start |
+| `Q` | quits |
+| anything else | an address to go to |
+
+A single letter is a command; a longer word that isn't a number is taken as an address. CTRL-D at the prompt quits.
+
+Pages are not kept in memory. `B`, `H` and `T` load the page again from the network.
+
+### Into a pipe or a file
+
+When standard output is not a terminal, lmb prints the whole page with no prompts, then the links under `References:`, and exits:
+
+```
+Test & page
+Welcome
+
+Go to About[1] or news[2].
+
+References:
+[1] http://example.com/about
+[2] http://example.com/d/news.html
+```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | usage error, no modem, line or file error, or the first page could not be loaded |
+
+If a later page fails to load, lmb stays on the prompt and `B` returns to where you were.
+
+## What a page looks like
+
+- Tags are dropped. Block tags (`p`, `div`, `h1`–`h6`, `table`, `tr`, `ul`, `ol`, `form`, `section`, ...) break the text into paragraphs; `br` breaks a line.
+- `<li>` starts a line with `*`.
+- Table cells (`td`, `th`) are separated by a space.
+- `<pre>` keeps its lines and spaces.
+- `<img>` shows as `[IMAGE]`.
+- `<script>` and `<style>` are skipped, as are comments and `<!DOCTYPE>`.
+- `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&nbsp;` and decimal entities (`&#65;`) are decoded. Hex entities (`&#x41;`), characters outside ASCII and UTF-8 sequences show as `?`; `&#160;` is a space.
+- Words are wrapped at 39 columns (a 40th character would make the C64 screen wrap on its own).
+- A link shows as its text followed by `[n]`. Only links lmb can follow are numbered: `#fragment`, `mailto:`, `javascript:` and other schemes are shown as plain text.
+
+## Search boxes
+
+A form sent with GET (no `method`, or `method="get"`) gets its first text field (`type="text"`, `type="search"` or no type) shown as `[_][n]`. On FrogFind:
+
+```
+Leap to: [_][1]
+```
+
+Typing `1` asks:
+
+```
+Search: commodore 64
+```
+
+and lmb loads the form's `action` with the words added as `?name=words`, here `GET /?q=commodore+64`. Spaces become `+`; anything other than letters, digits and `-._~` is sent as `%XX`. If the action already has a `?`, the words are added with `&`. A form with no action sends to the page itself. An empty line stays on the page.
+
+What is skipped: POST forms, hidden fields, buttons, every field after the first one of a form, and a form whose action is longer than 64 characters. In the link list (`L`, or `References:`) a search box shows as `[n] ? url`.
+
+## Features and limits
+
+**The network.** lmb opens `/dev/ttyS0`, dials `ATDT"host:80"` (or `ATDS"host:443"` for https, where the modem does the TLS), waits for `CONNECT`, sends an HTTP/1.0 request and reads until the modem reports `NO CARRIER`. The request is:
+
+```
+GET /path HTTP/1.0
+Host: host
+User-Agent: LMB/1.0 [Lynx] breadbin
+Connection: close
+```
+
+The `[Lynx]` matters: sites made for old computers look for a known old browser. FrogFind sends a plain page to Lynx, adds a `<style>` block for an agent it doesn't know, and sends a modern browser back to its front page.
+
+**Flow control.** On the console, while lmb waits at a prompt it stops reading the line. RTS flow control holds the rest of the page in the modem, so a long page is never lost, it simply waits.
+
+**Hanging up.** Following a link, going back or quitting in the middle of a page sends `+++` and `ATH`, then drops whatever still comes on the line until it has been silent for a second. The server may have hung up long before: the rest of the page and the modem's `NO CARRIER` were only held by RTS, and the modem, already back in command mode, answers `ERROR`. Dropping all of it keeps it from being read as the answer to the next dial (by lmb, or by the next program on the line). A link that fails from a page shown in part goes back to the prompt, as from a whole one.
+
+**Redirects.** A 3xx answer with a `Location` is followed, http to https too, up to 3 times. The server has already hung up, so lmb sends no `+++ATH` (the modem, back in command mode, would take it as a command): it drops whatever still arrives until the line has been silent for a second, then dials the new address.
+
+**Timeouts.** About 60 s to connect, and 30 s of silence after the last data ends the page (`lmb: timed out`; what came is still shown).
+
+| Limit | Value |
+|---|---|
+| Address (host) | 60 characters |
+| URL | 199 characters |
+| An href | 160 characters (longer links aren't numbered) |
+| A form action | 64 characters |
+| Links on a page | 99 |
+| Back history | 32 pages, plus the home page |
+| Redirects in a row | 3 |
+| Search words | 79 characters typed, the URL must still fit 199 |
+
+## Memory usage
+
+lmb is a normal relocatable Breadbin program. The loader gives it a run of 256-byte pages: code, read-only data, BSS (zero-filled), then the arguments.
+
+| Part | Bytes | What |
+|---|---|---|
+| CODE | 5309 | the program |
+| RODATA | 759 | messages, the request, the tag table (185 bytes), entities, attribute names |
+| BSS | 1438 | buffers and state, below |
+| **Total in RAM** | **7506** | **30 pages**, about a quarter of the 31 KB program pool |
+| Zero page | 4 | `ptr`, `sptr` (besides the system's own, such as `r0` and `r1`) |
+| `/bin/lmb` on disk | 7879 | the CX file: the program and its relocation data |
+
+The BSS, largest first:
+
+| Buffer | Bytes | Holds |
+|---|---|---|
+| `hbuf` | 201 | the href being read, a link record, a URL being resolved or a search |
+| `url` | 200 | the address of the page being shown |
+| `bpath` | 200 | the page's path, to resolve relative links against |
+| `ilo`, `ihi` | 99 + 99 | where each link starts in the link file |
+| `cbuf` | 80 | the line typed at the prompt |
+| `cmd` | 71 | the dial command |
+| `ibuf` | 64 | bytes just read from the line |
+| `fbuf` | 64 | the action of the open form |
+| `bhost` | 60 | the page's host |
+| `obuf` | 48 | a prompt or a list line |
+| `lbuf`, `wbuf` | 41 + 39 | the line and the word being filled |
+| `tbuf` | 40 | the title |
+| `n_lnk`, `n_bak` | 16 + 16 | the names of the two temp files |
+| `key`, `aname`, `vbuf` | 10 + 7 + 8 | a tag or entity name, an attribute name, a method or type value |
+| the rest | about 75 | one-byte state: renderer, HTTP, paging, links, timeouts |
+
+The page itself is never stored: each byte goes through the renderer as it arrives. What would not fit in RAM goes to two files in `/tmp` (fast with an REU or GeoRAM, on the boot disk without), both removed when lmb exits:
+
+| File | Holds | Size |
+|---|---|---|
+| `/tmp/lmb<pid>.lnk` | the hrefs of the page as written, each ending in 0 | up to about 16 KB (99 links of 160 bytes); a few hundred bytes usually |
+| `/tmp/lmb<pid>.bak` | 200-byte records: the home page, then a ring of 32 to go back to | up to 6600 bytes |
+
+Only the links' offsets (`ilo`/`ihi`) are in RAM; following link `n` seeks to its offset and reads the href back.
+
+## Code structure
+
+All of lmb is one source file, `src/bin/lmb.s` (about 2800 lines, ca65). It uses the system calls and three library routines (`eprint`, `argn`, `perr`).
+
+### The flow
+
+```
+start --> load --> parse --> dial --> request --> receive --> endpage --> prompt
+           ^                                                                |
+           +------------------ abort (a link, an address, B, H, T) <--------+
+```
+
+`load` resets the page state, and `abort` resets the stack and jumps back to it, so following a link from deep inside the prompt is just setting `url` and calling `abort`.
+
+While a page is received, each byte goes down a pipeline of small routines, each a state machine fed one byte at a time:
+
+```
+rdat  -> receive -> feed  ->  http  ->  html  ->  emitc -> putch -> flushword -> eline -> screen
+(line)   (paging,   (watches  (status,  (tags,    (title   (word     (wrap at       (a line;
+          timeouts)  NO       Location, entities, or text)  buffer)   39 columns)    stop after
+                     CARRIER) headers)  comments)                                    a screenful)
+```
+
+### The sections
+
+| Lines | Routines | What they do |
+|---|---|---|
+| 1–118 | header, constants, macros | usage notes, limits, tag action codes, `setr0`/`setsp`/`settmo` |
+| 119–206 | `start`, `abort` | arguments, the modem check, opening the line and the temp files |
+| 207–298 | `load`, `reload`, `endpage`, `cmdloop`, `pgfail` | one page from start to end, and what happens when it fails |
+| 299–371 | `quit`, `lerr`, `berr`, `mknames` | closing, removing the temp files, their names from the pid |
+| 372–454 | `parse`, `scheme`, `lower` | an address into secure flag, host and path |
+| 455–670 | `dial`, `request`, `receive`, `feed` | the modem call, the GET request, reading with paging and timeouts, spotting `NO CARRIER` |
+| 671–771 | `http`, `redirect` | the status line and headers; following a `Location` |
+| 772–1508 | `html`, `tagstart`, `tagc`/`tg1`–`tg9`, `vstart`, `vch`, `tagend`, `doform`, `doinput`, `doa`, `addlink`, `fok`, `closelink`, `lookup` | the HTML renderer: tag names and attributes, what each tag does, links and search boxes |
+| 1509–1617 | `entc`, `entout`, `entnum` | entities, named and numeric |
+| 1618–1855 | `emitc`, `titlec`, `putch`, `flushword`, `parbreak`, `eline`, `ensure_title` | text out: words, wrapping, paragraphs, the title bar, the pause after a screenful |
+| 1856–1887 | `lseek`, `readlink` | the link file |
+| 1888–2099 | `resolve`, `norm`, `mkurl` | a relative href against the page: `../`, `./`, `/`, `?`, `#`, schemes |
+| 2100–2191 | `pushcur`, `popurl`, `bput`, `bget`, `bseek` | the back file and its ring |
+| 2192–2563 | `prompt`, `follow`, `query`, `safe`, `hexd`, `listl`, `prline` | the prompt and its commands, search words, the link list |
+| 2564–2639 | `rdat`, `drain`, `nap`, `tick`, `hangif`, `hangup` | the line: reading, waiting, hanging up |
+| 2640–end | RODATA, BSS | strings, `tagtab`, `enttab`, attribute names, buffers |
+
+### How the renderer reads a tag
+
+`html` dispatches on `rst` (text, tag, entity, comment, `<` inside script). Inside a tag, `ts` walks through the tag name, attribute names, `=` and quoted or bare values. The tag name goes into `key` and is looked up in `tagtab` (length, name, action). When a value starts, `vstart` decides from the tag and the attribute name (in `aname`) whether to keep it, and sets `hcap`:
+
+| `hcap` | Kept in | For |
+|---|---|---|
+| 1 | `hbuf` | `href` of `<a>`, `name` of `<input>` |
+| 2 | `fbuf` | `action` of `<form>` |
+| 3 | `vbuf` (lower case) | `method` of `<form>`, `type` of `<input>` |
+
+At `>`, `tagend` acts on the tag's action code (`A_A`, `A_BLK`, `A_FORM`, `A_INPUT`, ...).
+
+### Link records
+
+A link is the href as written, followed by 0, appended to the link file. It is resolved only when it is followed or listed. A search box is a record that starts with byte `$01`, then the action, `?` (or `&`), the field name and `=`. `follow` sees the mark, `query` drops it and adds the encoded words, and the result is resolved like any href.

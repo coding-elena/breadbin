@@ -1392,5 +1392,307 @@ class EchoOptions(unittest.TestCase):
         self.assertEqual(self.v.run("echo -e"), "")
 
 
+def http_answer(page, status=b"200 OK", headers=b"Content-Type: text/html\r\n"):
+    """A web server's answer, then the modem's NO CARRIER when it closes."""
+    return (b"HTTP/1.0 " + status + b"\r\n" + headers + b"\r\n" + page +
+            b"\r\nNO CARRIER\r\n")
+
+
+def lmb_request(path, host=b"example.com"):
+    return (b"GET " + path + b" HTTP/1.0\r\nHost: " + host +
+            b"\r\nUser-Agent: LMB/1.0 [Lynx] breadbin\r\nConnection: close\r\n\r\n")
+
+
+LMB_PAGE = (b'<html><head><title>Test &amp; page</title>\n'
+            b'<script>var x = "<b>no</b>";</script><style>p{}</style></head>\n'
+            b'<body><!-- hidden --><h1>Welcome</h1>\n'
+            b'<p>Go to <a href="/about">About</a> or <a href="news.html">news</a>.\n'
+            b'<a href="#top">top</a> <a href="mailto:a@b.c">mail</a><br>'
+            b'caf\xc3\xa9 &lt;ok&gt; <a href=../up.html>up</a>\n'
+            b'<p>The quick brown fox jumps over the lazy dog and keeps on running.\n'
+            b'</body></html>')
+
+
+class LmbBase:
+    """lmb on a modem line: the peer plays the modem and the web server.
+    Its answers are keyed on the exact request, so a wrongly resolved link
+    gets no answer and the test fails."""
+
+    def boot(self, name, reu):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image(name), reu=reu, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        return v, peer
+
+    def top_row_reversed(self, v):
+        return all(c & 0x80 for c in v.mem(0x0400, 0x0427))
+
+
+class LmbDump(LmbBase, unittest.TestCase):
+    """lmb into a pipe: the page as text, then its links, resolved. Without
+    an REU, so /tmp (the link file) is on the boot disk."""
+
+    def test_page(self):
+        v, peer = self.boot("lmbdump", reu=False)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/d/intro.html"): http_answer(LMB_PAGE),
+        }
+        m = peer.mark()
+        out = v.run("lmb example.com/d/intro.html | cat", timeout=180)
+        self.assertEqual(out.splitlines(), [
+            "Test & page",
+            "Welcome",
+            "",
+            "Go to About[1] or news[2]. top mail",
+            "caf? <ok> up[3]",
+            "",
+            "The quick brown fox jumps over the lazy",
+            "dog and keeps on running.",
+            "",
+            "References:",
+            "[1] http://example.com/about",
+            "[2] http://example.com/d/news.html",
+            "[3] http://example.com/up.html",
+        ])
+        self.assertTrue(peer.text()[m:].startswith(
+            'ATDT"example.com:80"\rGET /d/intro.html HTTP/1.0\r\nHost: example.com\r\n'))
+        self.assertNotIn("lmb", v.run("ls /tmp"))           # its files are gone
+
+
+class LmbFollow(LmbBase, unittest.TestCase):
+    """On the console: the title as a reverse bar, following a link (the
+    relative href resolved against the page), B back, T reload, Q quit."""
+
+    def test_follow_and_back(self):
+        v, peer = self.boot("lmbfollow", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/d/intro.html"): http_answer(
+                b"<title>Start</title><p>See <a href='news.html'>news</a> and "
+                b"<a href=\"/about\">about</a>."),
+            lmb_request(b"/d/news.html"): http_answer(
+                b"<title>Today</title><p>Nothing happened."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com/d/intro.html\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+        self.assertTrue(self.top_row_reversed(v))           # padded to 40
+        self.assertIn("See news[1] and about[2].", v.screen())
+
+        m = peer.mark()
+        v.type("1\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/news.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Today")
+        self.assertTrue(self.top_row_reversed(v))
+
+        m = peer.mark()
+        v.type("b\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/intro.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+        v.type("b\n")                                       # nothing before it
+        v.wait_for("no page to go back to")
+
+        m = peer.mark()
+        v.type("t\n")                                       # the page again
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/intro.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+
+        v.type("q\n")
+        self.assertNotIn("lmb", v.run("ls /tmp"))           # its files are gone
+        # the line is cooked and free again: another lmb can have it
+        out = v.run("lmb example.com/d/news.html | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["Today", "Nothing happened."])
+
+
+LMB_FORM = (b'<title>Find</title><form action="/" method="get">Leap to: '
+            b'<input type=hidden name=k value=x>'
+            b'<input type="text" size="30" name="q"> '
+            b'<input type="submit" value="Go"></form>'
+            b'<form method=post action="/login"><input name="user"></form>'
+            b'<p><a href="/about">about</a>')
+
+
+class LmbForm(LmbBase, unittest.TestCase):
+    """A GET form's first text field is [_][n]: following it asks for the
+    words and sends them to the action as ?name=words. Hidden and submit
+    fields and POST forms are skipped."""
+
+    def test_search(self):
+        v, peer = self.boot("lmbform", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/find"): http_answer(LMB_FORM),
+            lmb_request(b"/?q=commodore+64"): http_answer(
+                b"<title>Results</title><p>Found it."),
+        }
+        out = v.run("lmb example.com/find | cat", timeout=180)
+        lines = out.splitlines()
+        self.assertIn("Leap to: [_][1]", lines)
+        self.assertIn("about[2]", lines)
+        self.assertIn("[1] ? http://example.com/?q=", lines)
+        self.assertIn("[2] http://example.com/about", lines)
+        self.assertNotIn("[3]", out)                        # no user field
+
+        v.type("clear\n")
+        v.type("lmb example.com/find\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertIn("Leap to: [_][1]", v.screen())
+        v.type("1\n")
+        v.wait_for("Search:")
+        v.type("\n")                                        # nothing: stay
+        v.wait_for("[End] #, url, Back, Quit:", timeout=60)
+        m = peer.mark()
+        v.type("1\n")
+        v.wait_for("Search:")
+        v.type("commodore 64\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /?q=commodore+64 HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Results")
+        v.type("q\n")
+
+
+class LmbRedirect(LmbBase, unittest.TestCase):
+    """A 301 is followed: the server has hung up, so no +++ATH; after a
+    second of silence the Location is dialled, an https one with ATDS and
+    port 443 (the modem does the TLS)."""
+
+    def test_redirect_to_https(self):
+        v, peer = self.boot("lmbredir", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/old"): http_answer(b"moved", b"301 Moved Permanently",
+                                              b"Location: https://secure.org/new\r\n"),
+            b'ATDS"secure.org:443"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/new", b"secure.org"): http_answer(b"<title>New</title>Here."),
+        }
+        m = peer.mark()
+        out = v.run("lmb http://example.com/old | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["New", "Here."])
+        sent = peer.text()[m:]
+        self.assertIn("GET /new HTTP/1.0\r\nHost: secure.org\r\n", sent)
+        self.assertNotIn("+++", sent)
+        self.assertNotIn("ATH", sent)
+        self.assertLess(sent.index("GET /old HTTP/1.0"), sent.index('ATDS"secure.org:443"\r'))
+
+
+class LmbPaging(LmbBase, unittest.TestCase):
+    """A long page stops after a screenful (RTS holds the rest); RETURN
+    shows the next one; a link followed mid-page hangs up first."""
+
+    def test_screenful_then_follow(self):
+        v, peer = self.boot("lmbpage", reu=True)
+        body = b'<a href="/next">next</a>' + b"".join(b"<p>Line %d" % i for i in range(1, 41))
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/"): http_answer(b"<title>Long</title>" + body),
+            lmb_request(b"/next"): http_answer(b"<title>Next</title>Done."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com\n")
+        v.wait_for("#, url, Back, Quit, <RETURN>:", timeout=120)
+        s = v.screen()
+        self.assertEqual(v.screen_lines()[0], "Long")
+        self.assertIn("next[1]", s)
+        self.assertIn("Line 10", s)
+        self.assertNotIn("Line 11", s)                      # waits for RETURN
+
+        v.type("\n")
+        v.wait_for("Line 22", timeout=120)
+        time.sleep(2)
+        self.assertNotIn("Line 23", v.screen())
+
+        m = peer.mark()
+        v.type("1\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Next")
+        sent = peer.text()[m:]
+        self.assertLess(sent.index("+++ATH\r"), sent.index('ATDT"example.com:80"\r'))
+        self.assertIn("GET /next HTTP/1.0", sent)
+        v.type("q\n")
+        v.wait_for(" $")
+
+
+class LmbHangup(LmbBase, unittest.TestCase):
+    """The server hangs up while lmb waits at the prompt mid-page: the rest
+    of the page and the modem's NO CARRIER are held by RTS. Following a link
+    or quitting must drop all of it, or the next dial takes it for the
+    modem's answer (an N line: "connection failed", while the modem
+    connects). The modem, back in command mode, answers +++ATH with ERROR."""
+
+    def start(self, name, nlines, closed):
+        v, peer = self.boot(name, reu=True)
+        body = b'<a href="/next">next</a>' + b"".join(
+            b"No. %d<br>\r\n" % i for i in range(1, nlines + 1))   # N lines
+        page = http_answer(b"<title>Long</title>" + body)
+        if not closed:                    # the call is still up
+            page = page[:-len(b"\r\nNO CARRIER\r\n")]
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b'ATDT"example.com:80"\r\r\nCONNECT 9600\r\n',
+            b"+++ATH\r": (b"+++ATH\r\r\nERROR\r\n" if closed
+                          else b"\r\nOK\r\nATH\r\r\nOK\r\n"),
+            lmb_request(b"/"): page,
+            lmb_request(b"/next"): http_answer(b"<title>Next</title>Done."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com\n")
+        v.wait_for("#, url, Back, Quit, <RETURN>:", timeout=120)
+        time.sleep(2)                     # all of the answer is on its way
+        return v, peer
+
+    def follow(self, name, nlines):
+        v, peer = self.start(name, nlines, closed=True)
+        v.type("1\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Next")
+        self.assertIn("Done.", v.screen())
+        v.type("q\n")
+        v.wait_for(" $")
+
+    def test_follow_after_server_hung_up(self):
+        self.follow("lmbhup1", 40)
+
+    def test_follow_after_server_hung_up_long_rest(self):
+        self.follow("lmbhup2", 300)            # far more than the ring holds
+
+    def quit(self, name, closed):
+        v, peer = self.start(name, 300, closed)
+        v.type("q\n")
+        v.wait_for(" $", timeout=120)
+        self.assertNotIn("lmb", v.run("ls /tmp"))
+        # nothing of the old call is left on the line
+        out = v.run("lmb example.com/next | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["Next", "Done."])
+
+    def test_quit_after_server_hung_up(self):
+        self.quit("lmbhup3", closed=True)
+
+    def test_quit_call_still_up(self):
+        self.quit("lmbhup4", closed=False)
+
+    def test_failed_link_mid_page_keeps_lmb(self):
+        """A link that fails from a page shown in part goes back to the
+        prompt; lmb does not end."""
+        v, peer = self.start("lmbhup5", 40, closed=True)
+        peer.answers[b'ATDT"example.com:80"\r'] = b'ATDT"example.com:80"\r\r\nBUSY\r\n'
+        v.type("1\n")
+        v.wait_for("connection failed", timeout=120)
+        v.wait_for("Back, Quit:", timeout=60)
+        v.type("q\n")
+        v.wait_for(" $")
+
+
 if __name__ == "__main__":
     unittest.main()
