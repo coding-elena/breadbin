@@ -670,6 +670,10 @@ tty_tick:
         bne @w
         jsr t_cmd
         sta ACIA_CMD
+        jsr tty_nmi         ; a byte that came during the hold waits in the
+                            ; chip, and turning the receive interrupt on
+                            ; raises none: take it now, or the next byte
+                            ; overruns it
 @w:     lda t_thr           ; RTS off, so no transmit interrupt: a byte to
         beq @w2             ; send goes from here, one a jiffy (tty_nmi
         lda hold_cnt        ; sends when the chip is ready, and serves

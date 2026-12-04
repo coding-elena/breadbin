@@ -95,7 +95,7 @@ The transmit interrupt is on only while there is something to send.
 The fast read (`fr_recv`) and the serial bus code are timed to the cycle; an NMI inside them corrupts a transfer or misses a clock edge.
 
 - Before each step, they call `tty_hold`. It sets `hold_cnt = 3` and command `$03`: receive interrupt off and RTS off, so the other side should stop. The chip keeps one received byte.
-- `tty_tick` turns the chip back on 3 quiet jiffies after the last step.
+- `tty_tick` turns the chip back on 3 quiet jiffies after the last step, then calls `tty_nmi` at once. A byte that came during the hold is waiting in the chip, and turning the receive interrupt back on raises no interrupt for it: left there, the next byte overran it and it was lost (lmb without an REU lost the first letter of a link's text after writing the link to `/tmp` on disk).
 - While `hold_cnt` is set, nothing else writes the command register.
 
 A far end without RTS/CTS (VICE's TCP line) can lose bytes sent during disk work.
