@@ -8,8 +8,8 @@
 ; until the modem reports NO CARRIER. A 3xx answer with a Location is
 ; followed (3 times at most): the server hangs up after it, so there is
 ; no +++ATH (the modem, back in command mode, would take it for a
-; command); what comes is dropped until the line has been silent for a
-; second, then the Location is dialled.
+; command); wait for DCD off, drain the modem response, then dial
+; the Location.
 ;
 ; It says it is "LMB/1.0 [Lynx] breadbin". The Lynx is needed: sites for
 ; old computers look for a known old browser in the User-Agent. FrogFind
@@ -60,10 +60,13 @@
 .import eprint, argn, perr
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
+TTY_ST = $02A8          ; the ACIA status, kept up to date by the NMI:
+DCD_OFF = $20           ; bit 5 set = no carrier (the call is over)
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
 BUFSZ  = 64
 STEP   = 5              ; jiffies slept when the line has nothing
 DIAL_TICKS = 600        ; about 60 s to connect
+REDIR_TICKS = 60       ; about 5 s: the longest wait for the carrier to go
 IDLE_TICKS = 300        ; about 30 s of silence after the last data
 MAXHOST = 60            ; longest address
 MAXURL = 199            ; longest URL (and its buffers hold 200 bytes)
@@ -208,7 +211,8 @@ abort:  ldx savesp
 ; load: get url and show it
 load:   lda #0
         sta hops
-reload: jsr hangif
+reload: jsr showurl          ; first of all: clear, the destination on top
+        jsr hangif
         lda #0
         sta nlinks
         sta lflo
@@ -241,22 +245,7 @@ reload: jsr hangif
         ldx #>s_badurl
         jsr eprint
         jmp pgfail
-@ok:    lda inter
-        beq @nf
-        lda #12             ; a clear screen, the URL on top (the
-        jsr SYS_PUTC        ; title bar replaces it)
-        lda #<url
-        ldx #>url
-        jsr SYS_STRLEN
-        cmp #LW
-        bcc @sl
-        lda #LW
-@sl:    tax
-        lda #<url
-        ldy #>url
-        jsr wr1
-        jsr SYS_NEWLINE
-@nf:    jsr dial
+@ok:    jsr dial
         bcc @con
         jsr eprint
         jmp pgfail
@@ -295,6 +284,26 @@ pgfail: lda inter
         sta atend
         jmp cmdloop
 @q:     jmp quit1
+
+; showurl: on a terminal, clear the screen and show the URL on the top
+; row at once (before the old call is hung up, which takes seconds); the
+; title bar replaces it later
+showurl: lda inter
+        beq @r
+        lda #12
+        jsr SYS_PUTC
+        lda #<url
+        ldx #>url
+        jsr SYS_STRLEN
+        cmp #LW
+        bcc @sl
+        lda #LW
+@sl:    tax
+        lda #<url
+        ldy #>url
+        jsr wr1
+        jmp SYS_NEWLINE
+@r:     rts
 
 ; ---------------------------------------------------------------------
 ; quit: close and remove everything, exit with 0 (quit0) or 1 (quit1)
@@ -715,7 +724,9 @@ http:   ldx hstate
 @eol:   lda hcol
         bne @nl
         lda hline
-        beq @nl
+        beq @r              ; an empty line before the status line (the LF
+                            ; of CONNECT's CRLF, say): ignore it, or the
+                            ; status line would be read as a header
         lda hstat           ; an empty line: the end of the headers
         cmp #'3'
         bne @body
@@ -731,17 +742,31 @@ http:   ldx hstate
         sta hcol
         rts
 
-; redirect: load the Location. The server hangs up after a 3xx answer,
-; so no +++ATH (the modem would be back in command mode and take it for
-; a command): what comes on the line (the rest of the answer, the
-; modem's NO CARRIER) is dropped until it has been silent for a second,
-; then the next dial
+; redirect: wait for actual carrier loss (DCD off or NO CARRIER in the
+; stream) before redialling. Silence alone is insufficient when the
+; modem delays disconnect using S10.
 redirect: ldx locl
         lda #0
         sta hbuf,x
+        sta wm
+        ldy ri              ; the rest of this chunk may already hold
+@rest:  iny                 ; the end of the call: look at it first
+        cpy tot
+        bcs @wc
+        lda ibuf,y
+        jsr ncmatch         ; keeps Y
+        bcc @rest
+        bcs @gone           ; "NO CARRIER" seen
+@wc:    jsr waitcarrier
+        bcc @gone
+        jsr hangif          ; no sign of the carrier going (tty_st is only
+        jmp @next           ; refreshed by an NMI, and none comes while RTS
+                            ; holds the line): hang up ourselves, +++ATH
+                            ; is harmless if the modem is already offline
+@gone:  lda #0
         sta conn
-        jsr quiet
-        inc hops
+        jsr quiet           ; discard the trailing modem result
+@next:  inc hops
         lda hops
         cmp #4
         bcs @many
@@ -2603,7 +2628,8 @@ putp:   sta r0
         lda fd
         jmp SYS_WRITE
 
-; hangif: if connected, hang up. The server may have hung up already
+; hangif: if connected, hang up (with +++ATH only while DCD says there
+; is a call: with DCD off the modem has hung up itself). The server may have hung up already
 ; while RTS held the line (lmb waiting at a prompt): then the rest of the
 ; page and the modem's NO CARRIER are still to come, and the modem, back
 ; in command mode, answers +++ATH with ERROR. Either way all that comes is
@@ -2613,15 +2639,81 @@ hangif: lda conn
         beq @r
         lda #0
         sta conn
+        lda TTY_ST          ; DCD off: the call is over already, the modem
+        and #DCD_OFF        ; is in command mode: no +++ATH (2 s of guard
+        bne @gone           ; times, and it would only answer ERROR)
         jsr hangup
-        jmp quiet
+@gone:  jmp quiet
 @r:     rts
 
+; waitcarrier: discard the rest of the answer until the call is over.
+; The call is over when ANY of these shows up (TTY_ST alone is not
+; trusted: it is only refreshed by the NMI and was seen staying on
+; "carrier" after the modem had sent DCD off and NO CARRIER):
+;   - DCD off in TTY_ST
+;   - the text "NO CARRIER" in the stream (wm = bytes matched so far)
+;   - an empty read (the line is gone, as in receive)
+; C clear: disconnected. C set: timeout or line error.
+; Bound the wait even if the server keeps sending data.
+waitcarrier:
+        settmo REDIR_TICKS
+@lp:    jsr rdat            ; drain all that waits: it frees the ring, RTS
+        bcs @e              ; goes on, VICE delivers what it held (DCD off,
+        beq @chk            ; NO CARRIER) and the NMIs refresh tty_st
+        sta tot
+        ldy #0
+@s:     lda ibuf,y
+        jsr ncmatch
+        bcs @gone           ; NO CARRIER in the stream
+        iny
+        cpy tot
+        bne @s
+        jmp @lp             ; more may wait
+@e:     cmp #EAGAIN
+        bne @fail
+@chk:   lda TTY_ST          ; drained: now DCD is worth looking at
+        and #DCD_OFF
+        bne @gone
+        jsr tick
+        bcs @fail
+        jsr nap             ; give VICE time to send more
+        jmp @lp
+@gone:  clc
+        rts
+@fail:  sec
+        rts
+
+; ncmatch: A = a byte; match it against "NO CARRIER" (wm = matched so
+; far). C set when the whole text has been seen. Keeps Y.
+ncmatch: ldx wm
+        cmp pat,x
+        bne @mis
+        inx
+        stx wm
+        cpx #PATLEN
+        beq @hit
+        clc
+        rts
+@hit:   sec
+        rts
+@mis:   ldx #0              ; start over; this byte may begin a new match
+        stx wm
+        cmp pat
+        bne @r
+        inc wm
+@r:     clc
+        rts
+
 ; quiet: read and drop what comes on the line until it has been silent
-; for a second (drain stops at the first empty read: at 9600 baud the
+; for a second (a quarter of a second with DCD off) (drain stops at the first empty read: at 9600 baud the
 ; next bytes are still on their way)
 quiet:
-@sil:   settmo 60/STEP      ; a second of naps
+@sil:   lda TTY_ST          ; DCD off: the call is over, what is left is
+        and #DCD_OFF        ; in the modem's buffer and comes without gaps:
+        beq @full           ; a quarter of a second of silence will do
+        settmo 15/STEP
+        jmp @rd
+@full:  settmo 60/STEP      ; a second of naps
 @rd:    jsr rdat
         bcc @got
         cmp #EAGAIN
@@ -2799,6 +2891,7 @@ hsp:    .res 1
 hstat:  .res 1          ; the first digit of the status
 locl:   .res 1
 m:      .res 1          ; bytes of "NO CARRIER" matched
+wm:     .res 1          ; same, while waiting for the end of a call
 fch:    .res 1
 rmx:    .res 1
 tot:    .res 1
