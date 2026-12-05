@@ -399,9 +399,17 @@ tty_init:
         dex
         bpl @z
         lda ACIA_ST
+        sta tty_st          ; lines as they are now (bit 5 DCD, bit 6 DSR, 1 = off)
         and #$20
-        sta t_dcd           ; DCD as it is now
-        lda #MAP_KERNAL
+        sta t_dcd
+        lda mp_b
+        cmp #$c0
+        beq @un             ; a modem: DCD is its call state, never a hangup
+        lda t_dcd
+        bne @un             ; DCD off or not wired (3-wire cable, floating
+        lda #1              ; input): never trust it. Asserted at boot: the
+        sta t_darm          ; terminal or the pty drives it, so losing it hangs up
+@un:    lda #MAP_KERNAL
         sta $01
         plp
         lda #CMD_IDLE
@@ -414,31 +422,38 @@ tty_init:
 ; interrupts off and the NMI hooks still inert (tty_on is not set yet).
 ; DTR is raised: VICE connects its TCP line then, and the 6551 does not
 ; receive with DTR off.
-;  1. DSR, up to ~50 ms: off = nothing there (VICE with no listener on its
-;     TCP port, a cable with nothing at the far end): send nothing.
-;  2. ESC [ 5 n (ANSI device status), ~0.4 s for ESC [ 0 n: a VT100/ANSI
-;     terminal (xterm, Windows Terminal, PuTTY behind socat). AT is then
-;     not sent, so it never shows on the terminal's screen.
-;  3. CR A T CR, ~0.4 s for OK: a Hayes modem (tcpser, a WiFi modem). The
-;     first CR ends the line the modem got from step 2.
+; DSR and DCD are only hints, never a gate: a 3-wire cable, a socat pty and
+; the IP232 server (DSR follows its DCD, off until a call) show no DSR with
+; a live device behind them. So the probes always run; DSR only sets how long
+; they wait: ~0.46 s per probe when DSR is up, ~0.23 s when it is not (a
+; terminal or modem answers within ms; nothing there costs ~0.5 s of boot).
+;  1. ESC [ 5 n (ANSI device status): ESC [ 0 n = a VT100/ANSI terminal
+;     (xterm, Windows Terminal, PuTTY behind socat, a real terminal on the
+;     serial port). AT is then not sent, so it never shows on its screen.
+;  2. CR A T CR: OK = a Hayes modem (tcpser, a WiFi modem, wifitcpser). The
+;     first CR ends the line the modem got from step 1 (it answers ERROR).
+; Silent: $80, a plain card (a dumb terminal or nothing: login starts as before).
 ; Every wait is bounded, also when the chip never takes a byte (TDRE stays
-; clear) or bytes keep coming.
+; clear) or bytes keep coming. Stale and trailing bytes are dropped.
 ; Out: A = $80 plain card, $a0 ANSI terminal, $c0 modem.
 modem_probe:
         lda #$0b            ; DTR on, receive IRQ off
         sta ACIA_CMD
+        lda #$80            ; wait count (x 256 polls, ~0.46 s) with DSR
+        sta mp_n
         lda #16             ; 16 * 256 polls (~50 ms) for DSR
         sta mp_b
         ldy #0
 @dsr:   lda ACIA_ST
-        and #$40            ; DSR: 0 = the far end is there
-        beq @line
+        and #$40            ; DSR: 0 = asserted
+        beq @go
         dey
         bne @dsr
         dec mp_b
         bne @dsr
-        beq @plain          ; nobody on the line
-@line:  lda ACIA_DATA       ; drop a stale byte
+        lda #$40            ; no DSR: shorter waits, still probe
+        sta mp_n
+@go:    jsr mp_flush        ; what a terminal typed or a modem said before
         ldx #q_dsr - mp_str
         jsr mp_send
         bcs @plain
@@ -446,6 +461,7 @@ modem_probe:
         ldy #$6e
         jsr mp_wait
         bcs @at
+        jsr mp_flush
         lda #$a0            ; an ANSI terminal answered
         rts
 @at:    ldx #q_at - mp_str
@@ -455,10 +471,31 @@ modem_probe:
         ldy #$4b
         jsr mp_wait
         bcs @plain
+        jsr mp_flush        ; the CR LF after OK
         lda #$c0            ; a modem answered
         rts
 @plain: lda #$80
         rts
+
+; mp_flush: drop received bytes until ~10 ms of silence (at most 200 bytes,
+; so a chattering line cannot stall the boot). Clobbers A, X, Y, mp_c.
+mp_flush:
+        lda #200
+        sta mp_c
+        ldx #3
+        ldy #0
+@f:     lda ACIA_ST
+        and #$08            ; RDRF
+        beq @q
+        lda ACIA_DATA
+        ldx #3              ; a byte came: the silence starts again
+        dec mp_c
+        beq @d
+@q:     dey
+        bne @f
+        dex
+        bne @f
+@d:     rts
 
 ; mp_send: send the zero-terminated string at mp_str+X, giving each byte
 ; ~50 ms to go out. C set when the chip never took one.
@@ -483,7 +520,7 @@ mp_send:
 @done:  clc
         rts
 
-; mp_wait: poll ~0.4 s (128 * 256 polls, counted whether or not a byte came)
+; mp_wait: poll mp_n * 256 polls (counted whether or not a byte came)
 ; for byte A followed by byte Y. C clear when they came.
 mp_wait:
         sta mp_1
@@ -491,7 +528,7 @@ mp_wait:
         lda #0
         sta mp_b            ; no previous byte yet
         tay
-        ldx #$80
+        ldx mp_n            ; ~0.46 s with DSR, ~0.23 s without
 @w:     lda ACIA_ST
         and #$08            ; RDRF
         beq @t
@@ -519,6 +556,7 @@ q_at:   .byte 13, $41, $54, 13, 0           ; CR A T CR
 ; scratch (RAM in INIT): mp_b the previous byte read (tty_init keeps the
 ; result there), mp_c a counter, mp_1/mp_2 the pair looked for
 mp_b:   .byte 0
+mp_n:   .byte 0
 mp_c:   .byte 0
 mp_1:   .byte 0
 mp_2:   .byte 0
@@ -550,6 +588,7 @@ i_cr:     .res 1        ; input: the last byte was CR (drop a following LF)
 o_esc:    .res 1        ; output: 1 after ESC, 2 row, 3 column, 4-6 colours
 o_row:    .res 1
 t_dcd:    .res 1        ; DCD as last seen
+t_darm:   .res 1        ; 1: a lost DCD hangs up (set by tty_init)
 tf_wake:  .res 1        ; flags from the NMI for tty_tick
 tf_int:   .res 1
 tf_stp:   .res 1
@@ -640,7 +679,9 @@ tty_nmi:
         bne @dcd
 @idle:  jsr t_cmd           ; nothing left: transmit interrupt off
         sta ACIA_CMD
-@dcd:   lda tty_st
+@dcd:   lda t_darm          ; DCD is a hangup signal only on a line where it
+        beq @next           ; was seen asserted at boot (not on a modem: there
+        lda tty_st          ; it is the call state, tty_st bit 5 for the program)
         and #$20            ; carrier lost: hang up
         cmp t_dcd
         beq @next
