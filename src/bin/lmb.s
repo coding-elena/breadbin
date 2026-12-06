@@ -61,6 +61,7 @@
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
 TTY_ST = $02A8          ; the ACIA status, kept up to date by the NMI:
+ACIA_ST = $de01         ; 6551 ACIA status, bit 7 IRQ, 5 DCD (1 = no carrier), 4 TDRE, 3 RDRF
 DCD_OFF = $20           ; bit 5 set = no carrier (the call is over)
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
 BUFSZ  = 64
@@ -759,7 +760,7 @@ redirect: ldx locl
         bcs @gone           ; "NO CARRIER" seen
 @wc:    jsr waitcarrier
         bcc @gone
-        jsr hangif          ; no sign of the carrier going (tty_st is only
+        jsr hangnow         ; no sign of the carrier going (tty_st is only
         jmp @next           ; refreshed by an NMI, and none comes while RTS
                             ; holds the line): hang up ourselves, +++ATH
                             ; is harmless if the modem is already offline
@@ -2628,23 +2629,33 @@ putp:   sta r0
         lda fd
         jmp SYS_WRITE
 
-; hangif: if connected, hang up (with +++ATH only while DCD says there
-; is a call: with DCD off the modem has hung up itself). The server may have hung up already
-; while RTS held the line (lmb waiting at a prompt): then the rest of the
-; page and the modem's NO CARRIER are still to come, and the modem, back
-; in command mode, answers +++ATH with ERROR. Either way all that comes is
-; dropped until the line is quiet, or the next dial would take it for its
-; answer (an N line: "connection failed", while the modem connects)
+; hangif: if connected, end the call. The server may have hung up while
+; RTS held the line (lmb waiting at a prompt): the rest of the page, DCD
+; off and NO CARRIER are still held (VICE holds the DCD flag with them; a
+; real ACIA card or a WiFi modem sets DCD at once, but the text waits the
+; same). So first release RTS and drain everything (waitcarrier): NO
+; CARRIER in the stream or DCD off means the modem is in command mode
+; already, so no +++ATH (guard times, and it would only answer ERROR).
+; Only with no sign of the call ending is it hung up. Then the line is
+; quieted, or the next dial would take what is left for its answer.
 hangif: lda conn
         beq @r
         lda #0
-        sta conn
-        lda TTY_ST          ; DCD off: the call is over already, the modem
-        and #DCD_OFF        ; is in command mode: no +++ATH (2 s of guard
-        bne @gone           ; times, and it would only answer ERROR)
-        jsr hangup
-@gone:  jmp quiet
+        sta wm
+        jsr waitcarrier     ; C clear: the call is over
+        bcc hgone
+        jmp hangnow
 @r:     rts
+
+; hangnow: hang up without waiting (the caller has waited already). A
+; last look at DCD itself: off means the modem hung up
+hangnow: lda ACIA_ST
+        and #DCD_OFF
+        bne hgone
+        jsr hangup
+hgone:  lda #0
+        sta conn
+        jmp quiet
 
 ; waitcarrier: discard the rest of the answer until the call is over.
 ; The call is over when ANY of these shows up (TTY_ST alone is not
