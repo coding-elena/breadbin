@@ -119,7 +119,7 @@ The `[Lynx]` matters: sites made for old computers look for a known old browser.
 
 **Flow control.** On the console, while lmb waits at a prompt it stops reading the line. RTS flow control holds the rest of the page in the modem, so a long page is never lost, it simply waits.
 
-**Hanging up.** Following a link, going back or quitting in the middle of a page sends `+++` and `ATH`, then drops whatever still comes on the line until it has been silent for a second. The server may have hung up long before: the rest of the page and the modem's `NO CARRIER` were only held by RTS, and the modem, already back in command mode, answers `ERROR`. Dropping all of it keeps it from being read as the answer to the next dial (by lmb, or by the next program on the line). A link that fails from a page shown in part goes back to the prompt, as from a whole one.
+**Hanging up.** Following a link, going back or quitting while a call is still up first releases RTS and reads everything the modem was holding (`waitcarrier`), looking for `NO CARRIER` in the stream or DCD off. The server may have hung up long before: the rest of the page, DCD off and the modem's `NO CARRIER` were only held by RTS (a real ACIA card or a WiFi modem sets DCD at once, VICE holds the flag back with the data). If either shows, the modem is already in command mode and no `+++ATH` is sent: it would cost two guard times of about 1.2 s and be answered with `ERROR`. If neither shows within about 5 s (the server is still sending), lmb looks at DCD once more, then sends `+++` and `ATH`. In both cases it then drops whatever still comes on the line until it has been silent for a second (a quarter of a second with DCD off), so that it is not read as the answer to the next dial (by lmb, or by the next program on the line). Quitting in the middle of a live call can therefore take up to about 5 s. A link that fails from a page shown in part goes back to the prompt, as from a whole one.
 
 **Redirects.** A 3xx answer with a `Location` is followed, http to https too, up to 3 times. The server has already hung up, so lmb sends no `+++ATH` (the modem, back in command mode, would take it as a command): it drops whatever still arrives until the line has been silent for a second, then dials the new address.
 
@@ -180,7 +180,7 @@ Only the links' offsets (`ilo`/`ihi`) are in RAM; following link `n` seeks to it
 
 ## Code structure
 
-All of lmb is one source file, `src/bin/lmb.s` (about 2800 lines, ca65). It uses the system calls and three library routines (`eprint`, `argn`, `perr`).
+All of lmb is one source file, `src/bin/lmb.s` (about 2900 lines, ca65). It uses the system calls and three library routines (`eprint`, `argn`, `perr`).
 
 ### The flow
 
@@ -205,22 +205,22 @@ rdat  -> receive -> feed  ->  http  ->  html  ->  emitc -> putch -> flushword ->
 
 | Lines | Routines | What they do |
 |---|---|---|
-| 1–118 | header, constants, macros | usage notes, limits, tag action codes, `setr0`/`setsp`/`settmo` |
-| 119–206 | `start`, `abort` | arguments, the modem check, opening the line and the temp files |
-| 207–298 | `load`, `reload`, `endpage`, `cmdloop`, `pgfail` | one page from start to end, and what happens when it fails |
-| 299–371 | `quit`, `lerr`, `berr`, `mknames` | closing, removing the temp files, their names from the pid |
-| 372–454 | `parse`, `scheme`, `lower` | an address into secure flag, host and path |
-| 455–670 | `dial`, `request`, `receive`, `feed` | the modem call, the GET request, reading with paging and timeouts, spotting `NO CARRIER` |
-| 671–771 | `http`, `redirect` | the status line and headers; following a `Location` |
-| 772–1508 | `html`, `tagstart`, `tagc`/`tg1`–`tg9`, `vstart`, `vch`, `tagend`, `doform`, `doinput`, `doa`, `addlink`, `fok`, `closelink`, `lookup` | the HTML renderer: tag names and attributes, what each tag does, links and search boxes |
-| 1509–1617 | `entc`, `entout`, `entnum` | entities, named and numeric |
-| 1618–1855 | `emitc`, `titlec`, `putch`, `flushword`, `parbreak`, `eline`, `ensure_title` | text out: words, wrapping, paragraphs, the title bar, the pause after a screenful |
-| 1856–1887 | `lseek`, `readlink` | the link file |
-| 1888–2099 | `resolve`, `norm`, `mkurl` | a relative href against the page: `../`, `./`, `/`, `?`, `#`, schemes |
-| 2100–2191 | `pushcur`, `popurl`, `bput`, `bget`, `bseek` | the back file and its ring |
-| 2192–2563 | `prompt`, `follow`, `query`, `safe`, `hexd`, `listl`, `prline` | the prompt and its commands, search words, the link list |
-| 2564–2639 | `rdat`, `drain`, `nap`, `tick`, `hangif`, `hangup` | the line: reading, waiting, hanging up |
-| 2640–end | RODATA, BSS | strings, `tagtab`, `enttab`, attribute names, buffers |
+| 1–126 | header, constants, macros | usage notes, limits, tag action codes, `setr0`/`setsp`/`settmo` |
+| 127–210 | `start`, `abort` | arguments, the modem check, opening the line and the temp files |
+| 211–308 | `load`, `reload`, `endpage`, `cmdloop`, `pgfail` | one page from start to end, and what happens when it fails |
+| 309–381 | `quit`, `lerr`, `berr`, `mknames` | closing, removing the temp files, their names from the pid |
+| 382–464 | `parse`, `scheme`, `lower` | an address into secure flag, host and path |
+| 465–680 | `dial`, `request`, `receive`, `feed` | the modem call, the GET request, reading with paging and timeouts, spotting `NO CARRIER` |
+| 681–788 | `http`, `redirect` | the status line and headers; following a `Location` |
+| 789–1525 | `html`, `tagstart`, `tagc`/`tg1`–`tg9`, `vstart`, `vch`, `tagend`, `doform`, `doinput`, `doa`, `addlink`, `fok`, `closelink`, `lookup` | the HTML renderer: tag names and attributes, what each tag does, links and search boxes |
+| 1526–1634 | `entc`, `entout`, `entnum` | entities, named and numeric |
+| 1635–1872 | `emitc`, `titlec`, `putch`, `flushword`, `parbreak`, `eline`, `ensure_title` | text out: words, wrapping, paragraphs, the title bar, the pause after a screenful |
+| 1873–1904 | `lseek`, `readlink` | the link file |
+| 1905–2116 | `resolve`, `norm`, `mkurl` | a relative href against the page: `../`, `./`, `/`, `?`, `#`, schemes |
+| 2117–2208 | `pushcur`, `popurl`, `bput`, `bget`, `bseek` | the back file and its ring |
+| 2209–2582 | `prompt`, `follow`, `query`, `safe`, `hexd`, `listl`, `prline` | the prompt and its commands, search words, the link list |
+| 2583–2753 | `rdat`, `drain`, `nap`, `tick`, `hangif`, `hangnow`, `waitcarrier`, `ncmatch`, `quiet`, `hangup`, `guard` | the line: reading, waiting, ending a call (`hangif` waits for the carrier to go, `hangnow` hangs up at once, `hangup` is the `+++ATH`) |
+| 2754–end | RODATA, BSS | strings, `tagtab`, `enttab`, attribute names, buffers |
 
 ### How the renderer reads a tag
 
