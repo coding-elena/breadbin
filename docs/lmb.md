@@ -5,6 +5,8 @@
 ## Contents
 
 - [Usage](#usage)
+- [Internet access with wifitcpser](#internet-access-with-wifitcpser)
+- [Browsing the old web with TimeBackProxy](#browsing-the-old-web-with-timebackproxy)
 - [What a page looks like](#what-a-page-looks-like)
 - [Search boxes](#search-boxes)
 - [Features and limits](#features-and-limits)
@@ -73,6 +75,61 @@ References:
 | 1 | usage error, no modem, line or file error, or the first page could not be loaded |
 
 If a later page fails to load, lmb stays on the prompt and `B` returns to where you were.
+
+## Internet access with wifitcpser
+
+[wifitcpser](https://github.com/coding-elena/wifitcpser) emulates a Hayes-compatible WiFi modem card on the host computer. It uses the host's Internet connection and simulates WiFi association; no physical WiFi card is required in VICE.
+
+Start the modem before booting Breadbin:
+
+```sh
+python3 wifitcpser.py -v 25232 -s 9600 --ssid free
+```
+
+Configure VICE's RS232 network device to use `127.0.0.1:25232`, enable IP232 and select that device for the emulated serial interface. Match the serial speed to 9600 baud. For RS232 device 1, the VICE command-line settings are `-rsdev1 "127.0.0.1:25232" -rsdev1ip232`.
+
+`--ssid free` starts the modem with a simulated WiFi connection already established. Boot Breadbin with the modem available so its startup detection can succeed. Then browse the live web:
+
+```sh
+lmb frogfind.com
+lmb https://protoweb.org/
+```
+
+```text
+Breadbin/lmb <-> VICE <-> wifitcpser <-> Internet
+                   IP232
+```
+
+No archive proxy is needed for ordinary Internet access. See the [wifitcpser README](https://github.com/coding-elena/wifitcpser#readme) for additional modem and VICE settings.
+
+## Browsing the old web with TimeBackProxy
+
+For browsing historical websites, use [**TimeBackProxy**](https://github.com/coding-elena/timebackproxy) (*Turn back time. Browse the past.*), a lightweight Python HTTP proxy that retrieves archived pages from the Wayback Machine and OoCities. Its text mode simplifies HTML for old browsers such as lmb, while keeping links navigable.
+
+Start TimeBackProxy on the host computer:
+
+```sh
+python3 timebackproxy.py --source auto --date 1994 --textmode --petscii
+```
+
+Instead of the live-web modem command above, start wifitcpser with proxy support in a second terminal:
+
+```sh
+python3 wifitcpser.py -v 25232 -s 9600 --ssid free --proxy 127.0.0.1:8888
+```
+
+Configure VICE to connect to wifitcpser at `127.0.0.1:25232` using IP232, and match the serial speed to 9600 baud. With lmb connected to wifitcpser, browse using the original HTTP addresses:
+
+```
+lmb http://www.yahoo.com/
+lmb http://www.altavista.com/
+```
+
+wifitcpser routes ordinary HTTP calls through TimeBackProxy transparently; no proxy configuration is needed in lmb. Use HTTP rather than HTTPS addresses for archived browsing.
+
+To change the requested archive year, enter `http://snapshot/1997` at the lmb prompt. TimeBackProxy redirects to the last successfully loaded page. Full Wayback timestamps are also accepted, for example `http://snapshot/19961017235908`.
+
+The recommended configuration enables `--textmode` and `--petscii` for simplified HTML and PETSCII-compatible display substitutions. Optionally add `--info` to show the actual Wayback capture date when available. Archived pages and links may be missing, and OoCities content is not date-selectable. Restart wifitcpser without `--proxy` to return to ordinary live-web browsing. See the [TimeBackProxy README](https://github.com/coding-elena/timebackproxy#readme) for more options.
 
 ## What a page looks like
 
