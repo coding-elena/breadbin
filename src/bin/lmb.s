@@ -8,8 +8,13 @@
 ; until the modem reports NO CARRIER. A 3xx answer with a Location is
 ; followed (3 times at most): the server hangs up after it, so there is
 ; no +++ATH (the modem, back in command mode, would take it for a
-; command); wait for DCD off, drain the modem response, then dial
-; the Location.
+; command); wait for the carrier to go, drain the modem response, then
+; dial the Location.
+;
+; The carrier: a 6551 shows it on DCD (status bit 5), but VICE's C64/C128
+; ACIA with IP232 keeps DCD on and shows the call on DSR (bit 6) instead.
+; So dial looks at both before the call and again at CONNECT, and keeps
+; the one that came on (cmask): DSR only when DSR alone did, else DCD.
 ;
 ; It says it is "LMB/1.0 [Lynx] breadbin". The Lynx is needed: sites for
 ; old computers look for a known old browser in the User-Agent. FrogFind
@@ -61,8 +66,10 @@
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
 TTY_ST = $02A8          ; the ACIA status, kept up to date by the NMI:
-ACIA_ST = $de01         ; 6551 ACIA status, bit 7 IRQ, 5 DCD (1 = no carrier), 4 TDRE, 3 RDRF
-DCD_OFF = $20           ; bit 5 set = no carrier (the call is over)
+                        ; bit 5 DCD, bit 6 DSR (1 = off). lmb never reads
+                        ; the chip itself: that would ack its NMI
+DCD_MASK = $20          ; the carrier on a 6551 (SwiftLink, Turbo232)
+DSR_MASK = $40          ; the carrier in VICE's C64 ACIA with IP232
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
 BUFSZ  = 64
 STEP   = 5              ; jiffies slept when the line has nothing
@@ -465,8 +472,13 @@ lower:  cmp #'A'
 ; ---------------------------------------------------------------------
 ; dial: ATDT"<host>:80" CR (ATDS, :443 for https; no port added when the
 ; address has one) and wait for CONNECT. C clear: connected. C set:
-; A/X = the message
-dial:   ldy #4
+; A/X = the message. cmask is the carrier bit from here on (DCD until
+; CONNECT says otherwise)
+dial:   lda TTY_ST          ; the lines with no call
+        sta cidle
+        lda #DCD_MASK
+        sta cmask
+        ldy #4
 @pf:    lda s_dial,y
         sta cmd,y
         dey
@@ -568,7 +580,22 @@ dial:   ldy #4
         ldx #>s_nocon
         sec
         rts
-@conn:  clc
+@conn:  jsr cdetect
+        clc
+        rts
+
+; cdetect: which line came on with the call? The bits that were off (1)
+; before dialing and are on (0) now; DSR only if DSR alone came on, DCD
+; otherwise (both, or neither: no change seen, keep the standard one)
+cdetect: lda TTY_ST
+        eor #$ff            ; 1 = on now
+        and cidle           ; ... and off before the call
+        and #DCD_MASK|DSR_MASK
+        ldx #DCD_MASK
+        cmp #DSR_MASK
+        bne @s
+        ldx #DSR_MASK
+@s:     stx cmask
         rts
 
 ; request: GET <path> HTTP/1.0, Host, User-Agent, Connection: close
@@ -743,7 +770,7 @@ http:   ldx hstate
         sta hcol
         rts
 
-; redirect: wait for actual carrier loss (DCD off or NO CARRIER in the
+; redirect: wait for actual carrier loss (cmask off or NO CARRIER in the
 ; stream) before redialling. Silence alone is insufficient when the
 ; modem delays disconnect using S10.
 redirect: ldx locl
@@ -2630,11 +2657,12 @@ putp:   sta r0
         jmp SYS_WRITE
 
 ; hangif: if connected, end the call. The server may have hung up while
-; RTS held the line (lmb waiting at a prompt): the rest of the page, DCD
-; off and NO CARRIER are still held (VICE holds the DCD flag with them; a
-; real ACIA card or a WiFi modem sets DCD at once, but the text waits the
-; same). So first release RTS and drain everything (waitcarrier): NO
-; CARRIER in the stream or DCD off means the modem is in command mode
+; RTS held the line (lmb waiting at a prompt): the rest of the page, the
+; carrier going (cmask) and NO CARRIER are still held (VICE handles IP232
+; carrier news in its receive path, so RTS holds them back with the data;
+; a real ACIA card sets DCD at once, but the text waits the same). So
+; first release RTS and drain everything (waitcarrier): NO CARRIER in
+; the stream or the carrier off means the modem is in command mode
 ; already, so no +++ATH (guard times, and it would only answer ERROR).
 ; Only with no sign of the call ending is it hung up. Then the line is
 ; quieted, or the next dial would take what is left for its answer.
@@ -2648,9 +2676,12 @@ hangif: lda conn
 @r:     rts
 
 ; hangnow: hang up without waiting (the caller has waited already). A
-; last look at DCD itself: off means the modem hung up
-hangnow: lda ACIA_ST
-        and #DCD_OFF
+; last look at the carrier: off means the modem hung up. TTY_ST, not the
+; chip: reading $DE01 here would clear its interrupt under the kernel's NMI,
+; which would then take it for RESTORE. waitcarrier has just drained the
+; line, so the NMIs have kept TTY_ST fresh
+hangnow: lda TTY_ST
+        and cmask
         bne hgone
         jsr hangup
 hgone:  lda #0
@@ -2660,8 +2691,8 @@ hgone:  lda #0
 ; waitcarrier: discard the rest of the answer until the call is over.
 ; The call is over when ANY of these shows up (TTY_ST alone is not
 ; trusted: it is only refreshed by the NMI and was seen staying on
-; "carrier" after the modem had sent DCD off and NO CARRIER):
-;   - DCD off in TTY_ST
+; "carrier" after the modem had sent carrier off and NO CARRIER):
+;   - the carrier (cmask) off in TTY_ST
 ;   - the text "NO CARRIER" in the stream (wm = bytes matched so far)
 ;   - an empty read (the line is gone, as in receive)
 ; C clear: disconnected. C set: timeout or line error.
@@ -2669,8 +2700,8 @@ hgone:  lda #0
 waitcarrier:
         settmo REDIR_TICKS
 @lp:    jsr rdat            ; drain all that waits: it frees the ring, RTS
-        bcs @e              ; goes on, VICE delivers what it held (DCD off,
-        beq @chk            ; NO CARRIER) and the NMIs refresh tty_st
+        bcs @e              ; goes on, VICE delivers what it held (carrier
+        beq @chk            ; off, NO CARRIER) and the NMIs refresh tty_st
         sta tot
         ldy #0
 @s:     lda ibuf,y
@@ -2682,8 +2713,8 @@ waitcarrier:
         jmp @lp             ; more may wait
 @e:     cmp #EAGAIN
         bne @fail
-@chk:   lda TTY_ST          ; drained: now DCD is worth looking at
-        and #DCD_OFF
+@chk:   lda TTY_ST          ; drained: now the carrier is worth looking at
+        and cmask
         bne @gone
         jsr tick
         bcs @fail
@@ -2716,11 +2747,12 @@ ncmatch: ldx wm
         rts
 
 ; quiet: read and drop what comes on the line until it has been silent
-; for a second (a quarter of a second with DCD off) (drain stops at the first empty read: at 9600 baud the
-; next bytes are still on their way)
+; for a second (a quarter of a second with the carrier off) (drain stops
+; at the first empty read: at 9600 baud the next bytes are still on their
+; way)
 quiet:
-@sil:   lda TTY_ST          ; DCD off: the call is over, what is left is
-        and #DCD_OFF        ; in the modem's buffer and comes without gaps:
+@sil:   lda TTY_ST          ; carrier off: the call is over, what is left is
+        and cmask           ; in the modem's buffer and comes without gaps:
         beq @full           ; a quarter of a second of silence will do
         settmo 15/STEP
         jmp @rd
@@ -2903,6 +2935,8 @@ hstat:  .res 1          ; the first digit of the status
 locl:   .res 1
 m:      .res 1          ; bytes of "NO CARRIER" matched
 wm:     .res 1          ; same, while waiting for the end of a call
+cidle:  .res 1          ; TTY_ST before dialing (no call)
+cmask:  .res 1          ; the carrier bit: DCD_MASK or DSR_MASK (1 = off)
 fch:    .res 1
 rmx:    .res 1
 tot:    .res 1

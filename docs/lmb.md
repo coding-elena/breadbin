@@ -176,7 +176,9 @@ The `[Lynx]` matters: sites made for old computers look for a known old browser.
 
 **Flow control.** On the console, while lmb waits at a prompt it stops reading the line. RTS flow control holds the rest of the page in the modem, so a long page is never lost, it simply waits.
 
-**Hanging up.** Following a link, going back or quitting while a call is still up first releases RTS and reads everything the modem was holding (`waitcarrier`), looking for `NO CARRIER` in the stream or DCD off. The server may have hung up long before: the rest of the page, DCD off and the modem's `NO CARRIER` were only held by RTS (a real ACIA card or a WiFi modem sets DCD at once, VICE holds the flag back with the data). If either shows, the modem is already in command mode and no `+++ATH` is sent: it would cost two guard times of about 1.2 s and be answered with `ERROR`. If neither shows within about 5 s (the server is still sending), lmb looks at DCD once more, then sends `+++` and `ATH`. In both cases it then drops whatever still comes on the line until it has been silent for a second (a quarter of a second with DCD off), so that it is not read as the answer to the next dial (by lmb, or by the next program on the line). Quitting in the middle of a live call can therefore take up to about 5 s. A link that fails from a page shown in part goes back to the prompt, as from a whole one.
+**Hanging up.** Following a link, going back or quitting while a call is still up first releases RTS and reads everything the modem was holding (`waitcarrier`), looking for `NO CARRIER` in the stream or the carrier off. The server may have hung up long before: the rest of the page, the carrier going and the modem's `NO CARRIER` were only held by RTS (a real ACIA card sets DCD at once; VICE reads IP232 carrier news in its receive path, so RTS holds it back with the data). If either shows, the modem is already in command mode and no `+++ATH` is sent: it would cost two guard times of about 1.2 s and be answered with `ERROR`. If neither shows within about 5 s (the server is still sending), lmb looks at the carrier once more, then sends `+++` and `ATH`. In both cases it then drops whatever still comes on the line until it has been silent for a second (a quarter of a second with the carrier off), so that it is not read as the answer to the next dial (by lmb, or by the next program on the line). Quitting in the middle of a live call can therefore take up to about 5 s. A link that fails from a page shown in part goes back to the prompt, as from a whole one.
+
+**Which line is the carrier.** A 6551 shows the carrier on DCD (status bit 5). VICE's C64/C128 ACIA does not: with IP232 (`$FF $01` carrier on, `$FF $00` off) DCD stays on whatever happens, and the call shows on DSR (bit 6) instead (status `$10` in a call, `$50` after it). So lmb doesn't assume a bit: `dial` keeps the status before dialing, and at `CONNECT` (`cdetect`) picks the bit that came on with the call: DSR if only DSR did, DCD otherwise (both, or no change seen). It keeps that bit (`cmask`) for the whole call; a new dial picks again. lmb reads the status from `TTY_ST`, which the kernel's NMI keeps, never from `$DE01`: reading the chip clears its interrupt, and the kernel's NMI would then take it for RESTORE. When no bit changes (VICE without IP232, as in `make run-tty`), lmb watches DCD as before and the end of a call is found by `NO CARRIER` and the timeouts.
 
 **Redirects.** A 3xx answer with a `Location` is followed, http to https too, up to 3 times. The server has already hung up, so lmb sends no `+++ATH` (the modem, back in command mode, would take it as a command): it drops whatever still arrives until the line has been silent for a second, then dials the new address.
 
@@ -262,22 +264,22 @@ rdat  -> receive -> feed  ->  http  ->  html  ->  emitc -> putch -> flushword ->
 
 | Lines | Routines | What they do |
 |---|---|---|
-| 1–126 | header, constants, macros | usage notes, limits, tag action codes, `setr0`/`setsp`/`settmo` |
-| 127–210 | `start`, `abort` | arguments, the modem check, opening the line and the temp files |
-| 211–308 | `load`, `reload`, `endpage`, `cmdloop`, `pgfail` | one page from start to end, and what happens when it fails |
-| 309–381 | `quit`, `lerr`, `berr`, `mknames` | closing, removing the temp files, their names from the pid |
-| 382–464 | `parse`, `scheme`, `lower` | an address into secure flag, host and path |
-| 465–680 | `dial`, `request`, `receive`, `feed` | the modem call, the GET request, reading with paging and timeouts, spotting `NO CARRIER` |
-| 681–788 | `http`, `redirect` | the status line and headers; following a `Location` |
-| 789–1525 | `html`, `tagstart`, `tagc`/`tg1`–`tg9`, `vstart`, `vch`, `tagend`, `doform`, `doinput`, `doa`, `addlink`, `fok`, `closelink`, `lookup` | the HTML renderer: tag names and attributes, what each tag does, links and search boxes |
-| 1526–1634 | `entc`, `entout`, `entnum` | entities, named and numeric |
-| 1635–1872 | `emitc`, `titlec`, `putch`, `flushword`, `parbreak`, `eline`, `ensure_title` | text out: words, wrapping, paragraphs, the title bar, the pause after a screenful |
-| 1873–1904 | `lseek`, `readlink` | the link file |
-| 1905–2116 | `resolve`, `norm`, `mkurl` | a relative href against the page: `../`, `./`, `/`, `?`, `#`, schemes |
-| 2117–2208 | `pushcur`, `popurl`, `bput`, `bget`, `bseek` | the back file and its ring |
-| 2209–2582 | `prompt`, `follow`, `query`, `safe`, `hexd`, `listl`, `prline` | the prompt and its commands, search words, the link list |
-| 2583–2753 | `rdat`, `drain`, `nap`, `tick`, `hangif`, `hangnow`, `waitcarrier`, `ncmatch`, `quiet`, `hangup`, `guard` | the line: reading, waiting, ending a call (`hangif` waits for the carrier to go, `hangnow` hangs up at once, `hangup` is the `+++ATH`) |
-| 2754–end | RODATA, BSS | strings, `tagtab`, `enttab`, attribute names, buffers |
+| 1–133 | header, constants, macros | usage notes, limits, tag action codes, `setr0`/`setsp`/`settmo` |
+| 134–217 | `start`, `abort` | arguments, the modem check, opening the line and the temp files |
+| 218–315 | `load`, `reload`, `endpage`, `cmdloop`, `pgfail` | one page from start to end, and what happens when it fails |
+| 316–388 | `quit`, `lerr`, `berr`, `mknames` | closing, removing the temp files, their names from the pid |
+| 389–471 | `parse`, `scheme`, `lower` | an address into secure flag, host and path |
+| 472–707 | `dial`, `cdetect`, `request`, `receive`, `feed` | the modem call and its carrier bit, the GET request, reading with paging and timeouts, spotting `NO CARRIER` |
+| 708–815 | `http`, `redirect` | the status line and headers; following a `Location` |
+| 816–1552 | `html`, `tagstart`, `tagc`/`tg1`–`tg9`, `vstart`, `vch`, `tagend`, `doform`, `doinput`, `doa`, `addlink`, `fok`, `closelink`, `lookup` | the HTML renderer: tag names and attributes, what each tag does, links and search boxes |
+| 1553–1661 | `entc`, `entout`, `entnum` | entities, named and numeric |
+| 1662–1899 | `emitc`, `titlec`, `putch`, `flushword`, `parbreak`, `eline`, `ensure_title` | text out: words, wrapping, paragraphs, the title bar, the pause after a screenful |
+| 1900–1931 | `lseek`, `readlink` | the link file |
+| 1932–2143 | `resolve`, `norm`, `mkurl` | a relative href against the page: `../`, `./`, `/`, `?`, `#`, schemes |
+| 2144–2235 | `pushcur`, `popurl`, `bput`, `bget`, `bseek` | the back file and its ring |
+| 2236–2609 | `prompt`, `follow`, `query`, `safe`, `hexd`, `listl`, `prline` | the prompt and its commands, search words, the link list |
+| 2610–2785 | `rdat`, `drain`, `nap`, `tick`, `hangif`, `hangnow`, `waitcarrier`, `ncmatch`, `quiet`, `hangup`, `guard` | the line: reading, waiting, ending a call (`hangif` waits for the carrier to go, `hangnow` hangs up at once, `hangup` is the `+++ATH`) |
+| 2786–end | RODATA, BSS | strings, `tagtab`, `enttab`, attribute names, buffers |
 
 ### How the renderer reads a tag
 

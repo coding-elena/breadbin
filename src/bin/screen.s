@@ -99,7 +99,21 @@
 ; the Hayes escape, GUARD jiffies of silence, +++, GUARD jiffies of
 ; silence (the guard time: S12 = 50, 1 s, on tcpser and most modems), then
 ; ATH CR. Without a call the modem is in command mode already: it ignores
-; the +++ and answers ATH with OK. DTR is not dropped for it: VICE's TCP
+; the +++ and answers ATH with OK. So when screen knows the call is over
+; (the carrier went), it skips all that, and its 2.4 s of guard times.
+;
+; The carrier: screen doesn't dial (the user types ATDT), so it watches
+; the ACIA status the kernel's NMI keeps (TTY_ST, bit 5 DCD, bit 6 DSR,
+; 1 = off) from the start. The first bit that comes on after the start is
+; the carrier of the call (cmask): DSR if DSR alone came on, else DCD. A
+; 6551 shows the carrier on DCD; VICE's C64/C128 ACIA with IP232 keeps DCD
+; on and shows the call on DSR. When that bit goes off the call is over,
+; and the status then is the new "no call" one for the next call. With no
+; bit ever changing (VICE without IP232, a modem with AT&C0), screen can't
+; tell, and hangs up with +++ATH as before. The chip itself ($DE01) is
+; never read: that would clear its interrupt under the kernel's NMI.
+;
+; DTR is not dropped for it: VICE's TCP
 ; line (without IP232) doesn't pass DTR on, and many modems ignore DTR
 ; anyway (AT&D0). Meanwhile what the line sends waits in the receive ring
 ; and keys in the keyboard buffer. CTRL-A h on a line that is not a modem
@@ -117,7 +131,10 @@
 ; tty_on lives in the kernel's LOWDATA ($02A7, first variable of tty.s):
 ; bit 6 set = a Hayes modem answered AT at boot (a modem line)
 TTY_ON = $02A7
-GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
+TTY_ST = $02A8          ; the ACIA status, kept by the NMI: bit 5 DCD, 6 DSR
+DCD_MASK = $20          ; the carrier on a 6551 (SwiftLink, Turbo232)
+DSR_MASK = $40          ; the carrier in VICE's C64 ACIA with IP232
+GUARD  = 70            ; jiffies of silence around +++ (more than 1 s)
 KBNDX   = $C6           ; KERNAL: keys in the keyboard buffer
 KV_RVS  = $C7           ; KERNAL: reverse flag
 KV_PNTR = $D3           ; KERNAL: cursor column in its logical line (0-79)
@@ -225,7 +242,14 @@ start:
         lda #1
         jmp SYS_EXIT
 @open:  sta fd
-        lda #$82            ; the line in binary mode: every byte as it is
+        lda TTY_ST          ; the lines as they are now: no call yet
+        sta cidle
+        lda #DCD_MASK
+        sta cmask
+        lda #0
+        sta incall
+        sta known
+        lda #$82           ; the line in binary mode: every byte as it is
         ldx fd
         jsr SYS_CONMODE
         bcs @err            ; EBUSY: another program has it
@@ -251,7 +275,8 @@ start:
         jsr enter_pet
 
 @main:  jsr cur_draw
-        lda KBNDX           ; a key waiting?
+        jsr carrier
+        lda KBNDX          ; a key waiting?
         beq @line
         php
         sei
@@ -293,7 +318,7 @@ start:
 quit:   jsr cur_hide
         bit TTY_ON          ; a modem line: hang up first (bit 6 -> V)
         bvc @stop
-        jsr hangup
+        jsr hangif
         jsr drain           ; the modem's answer (ATH echo, OK) must not
 @stop:  lda #$80            ; be left in the ring for the next reader
         ldx fd
@@ -361,7 +386,7 @@ dokey:  ldx prefix
         bne @cl
         bit TTY_ON          ; a modem line only (bit 6 -> V): on any other
         bvc @r              ; line there is nothing to hang up
-        jmp hangup
+        jmp hangif
 @cl:    cmp #'C'            ; c: clear the screen
         bne @r
         jmp clrkey
@@ -455,6 +480,43 @@ putp:   sta r0
         sta r1+1
         lda fd
         jmp SYS_WRITE
+
+; carrier: follow the call on a modem line (see the top). incall: 1 while
+; the carrier bit (cmask) is on; known: a carrier bit was seen to change,
+; so incall can be trusted
+carrier: bit TTY_ON         ; a modem line only (bit 6 -> V)
+        bvc @r
+        lda incall
+        bne @in
+        lda TTY_ST          ; no call: did a line come on?
+        eor #$ff            ; 1 = on now
+        and cidle           ; ... and off with no call
+        and #DCD_MASK|DSR_MASK
+        beq @r
+        ldx #DCD_MASK       ; DSR only if DSR alone came on
+        cmp #DSR_MASK
+        bne @s
+        ldx #DSR_MASK
+@s:     stx cmask
+        lda #1
+        sta incall
+        sta known
+@r:     rts
+@in:    lda TTY_ST          ; in a call: is the carrier still on?
+        and cmask
+        beq @r
+        lda TTY_ST          ; gone: this is how "no call" looks now
+        sta cidle
+        lda #0
+        sta incall
+        rts
+
+; hangif: hang up unless the call is known to be over already
+hangif: lda known
+        beq hangup          ; the carrier can't be told: hang up anyway
+        lda incall
+        bne hangup
+        rts
 
 ; hangup: +++ between two guard times, then ATH CR; then a moment more,
 ; so the modem's answer has come before screen goes on
@@ -1677,6 +1739,10 @@ savcol: .res 1
 savbd:  .res 1
 savbg:  .res 1
 savlock: .res 1
+cidle:  .res 1          ; TTY_ST with no call
+cmask:  .res 1          ; the carrier bit: DCD_MASK or DSR_MASK (1 = off)
+incall: .res 1          ; 1: the carrier is on
+known:  .res 1          ; 1: a carrier bit was seen to change
 n:      .res 1
 ip:     .res 1
 mode:   .res 1          ; 0 PETSCII, 1 ANSI

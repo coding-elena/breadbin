@@ -197,6 +197,6 @@ The probe runs once, at boot. A modem or terminal attached later isn't detected.
 ## Not done / not verified
 
 - The line probe is tested against tcpser and a terminal behind socat in VICE, not against a real modem or a real serial cable, and the 0.4 s windows may be short for a slow one. A modem that keeps DSR off isn't detected, and neither is tcpser when VICE uses its IP232 protocol (`-rsdev1ip232`): VICE then keeps DSR off.
-- DCD-based hangup is written but not tested: VICE may not drop DCD when the TCP peer goes away.
+- DCD-based hangup is written but not tested. VICE's C64/C128 ACIA doesn't drop DCD when the call ends: with IP232 it keeps DCD on and shows the carrier on DSR (bit 6: status `$10` in a call, `$50` after), so on such a line `t_darm` never fires. lmb picks DCD or DSR at each call instead (see [lmb.md](lmb.md)).
 - Open ROMs (MEGA65): not checked whether they leave `$02A7-$02FF` and the cassette buffer alone.
 - Multi-user safety: c64fs has no owners or permissions.
