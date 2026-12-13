@@ -8,11 +8,11 @@ LIBSRC  := $(wildcard src/lib/*.s)
 LIBOBJ  := $(BUILD)/lib/breadbin.lib
 ROOTSRC := $(shell find rootfs -type f)
 
-.PHONY: all clean test test-host test-ntsc test-openroms webdemo video run run-reu run-d81 run-tty
+.PHONY: all clean test test-host test-ntsc test-openroms webdemo video run run-fast run-reu run-d81 run-tty
 .SECONDARY:
 all: $(BUILD)/breadbin.d64 $(BUILD)/breadbin.d81
 
-$(BUILD)/k/%.o: src/kernel/%.s src/kernel/k.inc include/breadbin.inc
+$(BUILD)/k/%.o: src/kernel/%.s src/kernel/k.inc include/breadbin.inc include/version.inc
 	@mkdir -p $(dir $@)
 	ca65 -g -I src/kernel $< -o $@
 
@@ -27,7 +27,7 @@ $(LIBOBJ): $(patsubst src/lib/%.s,$(BUILD)/lib/%.o,$(LIBSRC))
 	rm -f $@
 	ar65 a $@ $^
 
-$(BUILD)/p/%.o: src/bin/%.s include/breadbin.inc
+$(BUILD)/p/%.o: src/bin/%.s include/breadbin.inc include/version.inc
 	@mkdir -p $(dir $@)
 	ca65 -g $< -o $@
 
@@ -105,6 +105,12 @@ video: all $(OPENROMS)/kernal_generic.rom $(OPENROMS)/basic_generic.rom $(OPENRO
 
 run: all
 	x64sc -autostart $(BUILD)/breadbin.d64
+
+# boots in a few seconds: the kernel goes straight into RAM (no KERNAL LOAD)
+# and VICE runs in warp until the login prompt, then at normal speed.
+# More VICE options: make run-fast VICEFLAGS="-reu -reusize 512"
+run-fast: all
+	python3 tools/runfast.py $(BUILD)/breadbin.prg $(BUILD)/breadbin.d64 $(VICEFLAGS)
 
 run-reu: all
 	x64sc -reu -reusize 512 -autostart $(BUILD)/breadbin.d64

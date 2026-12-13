@@ -10,7 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from vicetest import Vice, scratch_file  # noqa: E402
+from vicetest import Vice, free_port, scratch_file  # noqa: E402
 import mkimage  # noqa: E402
 
 IMAGE = os.path.join(ROOT, "build", "breadbin-test.d64")
@@ -666,9 +666,13 @@ class InodeAlloc(unittest.TestCase):
 
 class SerialPeer:
     """The far end of the C64's serial line (a SwiftLink in VICE): VICE
-    connects to this TCP server when Breadbin turns DTR on."""
+    connects to this TCP server when Breadbin turns DTR on.
 
-    def __init__(self):
+    `answers` maps bytes the C64 sends to the reply, sent at once (the boot
+    probe waits only ~0.4 s of C64 time, a few ms in warp mode): e.g.
+    {b"AT\\r": b"OK\\r\\n"} plays a modem, {b"\\x1b[5n": b"\\x1b[0n"} an ANSI terminal."""
+
+    def __init__(self, answers=None):
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", 0))
@@ -677,6 +681,8 @@ class SerialPeer:
         self.conn = None
         self.buf = b""
         self.lock = threading.Lock()
+        self.answers = answers or {}
+        self.pending = b""
 
     def vice_args(self):
         return ["-acia1", "-acia1base", "0xde00", "-acia1irq", "1", "-acia1mode", "1",
@@ -697,6 +703,11 @@ class SerialPeer:
                 return
             with self.lock:
                 self.buf += d
+            self.pending += d
+            for ask, reply in self.answers.items():
+                if ask in self.pending:
+                    self.conn.sendall(reply)
+                    self.pending = b""
 
     def text(self):
         with self.lock:
@@ -729,6 +740,454 @@ class SerialPeer:
                     s.close()
             except OSError:
                 pass
+
+
+class SerialNoPeer(unittest.TestCase):
+    """A SwiftLink whose line goes nowhere (VICE with nothing listening on
+    its TCP port): the modem probe must give up, not hang the boot."""
+
+    def test_boots_without_a_listener(self):
+        port = free_port()          # nothing listens here
+        # VICE then opens "127.0.0.1:<port>" as a file in the current directory
+        self.addCleanup(lambda: os.path.exists("127.0.0.1:%d" % port) and os.remove("127.0.0.1:%d" % port))
+        args = ["-acia1", "-acia1base", "0xde00", "-acia1irq", "1", "-acia1mode", "1",
+                "-myaciadev", "0", "-rsdev1", "127.0.0.1:%d" % port, "-rsdev1baud", "9600"]
+        with Vice(copy_image("nopeer"), reu=True, extra=args) as v:
+            v.wait_shell()
+            self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0x80)   # tty_on: a card, no modem
+            self.assertEqual(v.run("echo ok"), "ok")
+
+
+class LineProbe(unittest.TestCase):
+    """The boot asks what is on the line (modem_probe in tty.s): ESC [ 5 n
+    for an ANSI terminal, then AT for a Hayes modem. The peers here answer
+    at once; real tcpser answers too slowly for warp mode (it is detected
+    at normal speed)."""
+
+    def boot(self, name, answers):
+        peer = SerialPeer(answers)
+        self.addCleanup(peer.close)
+        v = Vice(copy_image(name), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        time.sleep(3)
+        return v, peer
+
+    def test_a_modem_is_found(self):
+        # tcpser echoes in command mode: the echo of ESC [ 5 n isn't ESC [ 0 n
+        v, peer = self.boot("modem", {b"\x1b[5n": b"\x1b[5n", b"AT\r": b"AT\r\r\nOK\r\n"})
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # card and modem
+        self.assertNotIn("login:", peer.text())             # no login on a modem line
+
+    def test_an_ansi_terminal_is_found(self):
+        v, peer = self.boot("ansiterm", {b"\x1b[5n": b"\x1b[0n"})
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xa0)   # card and ANSI terminal
+        self.assertNotIn("AT", peer.text())                 # AT never reaches its screen
+        peer.wait_for("login:")
+
+    def test_a_silent_listener_gets_a_plain_card(self):
+        v, peer = self.boot("silent", {})
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0x80)
+        self.assertIn("\x1b[5n", peer.text())
+        self.assertIn("AT\r", peer.text())
+        peer.wait_for("login:")
+
+
+class ScreenKeys(unittest.TestCase):
+    """screen sends the C64's keys as an ANSI terminal would (the table at
+    the top of screen.s): DEL is BS ($08), the Hayes backspace."""
+
+    def test_keys_on_the_line(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("screenkeys"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        time.sleep(1)
+        m = peer.mark()
+        # a b, INST/DEL, CRSR up down right left, RETURN (PETSCII)
+        v._cmd("keybuf ab\\x14\\x91\\x11\\x1d\\x9d\\x0d")
+        v._cmd("x", wait=0.25)
+        end = peer.wait_for("\r", since=m)
+        self.assertEqual(peer.text()[m:end], "ab\x08\x1b[A\x1b[B\x1b[C\x1b[D\r")
+
+
+class ScreenPetscii(unittest.TestCase):
+    """screen -p: it starts in PETSCII mode (bytes go to CHROUT) and the
+    keys go out as a C64 sends them; leaving puts the console back."""
+
+    def test_petscii_keys_and_display(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrpet"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        col0, lock0 = v.mem(0x0286, 0x0286)[0], v.mem(0x0291, 0x0291)[0]
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        m = peer.mark()
+        # a b, shifted A, INST/DEL, CRSR up down right left, SHIFT CLR, RETURN
+        v._cmd("keybuf ab\\xc1\\x14\\x91\\x11\\x1d\\x9d\\x93\\x0d")
+        v._cmd("x", wait=0.25)
+        end = peer.wait_for("\r", since=m)
+        self.assertEqual(peer.text()[m:end], "AB\xc1\x14\x91\x11\x1d\x9d\x93\r")
+        # clear, reverse on, H: PETSCII, not code page 437
+        peer.send("\x93\x12\x48")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x88:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x88)
+
+        def wait_mem(addr, want):
+            deadline = time.time() + 60
+            while time.time() < deadline and list(v.mem(addr, addr + len(want) - 1)) != want:
+                time.sleep(0.5)
+            self.assertEqual(list(v.mem(addr, addr + len(want) - 1)), want)
+
+        # clear forgets the line links: 41 X link row 1 to row 0, then after
+        # a clear CR goes from row 0 to row 1, not past it
+        peer.send("\x92\x93" + "X" * 41 + "\x93\rY")
+        wait_mem(0x0428, [0x19])
+        # no quote or insert mode, as in C64 terminal programs: after a "
+        # reverse on acts; INST makes room and X fills it
+        peer.send("\x93\"\x12A\x92\rB\x9d\x94X\r")   # CR: screen's cursor off B
+        wait_mem(0x0400, [0x22, 0x81])
+        wait_mem(0x0428, [0x18, 0x02])
+        # the BBS tries to lock the case ($08: ignored), switches it, goes
+        # red and reverse: CTRL-A k puts the console back and clears the
+        # screen
+        peer.send("\x08\x8e\x1c\x12")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0xd018, 0xd018)[0] & 2:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 0)     # uppercase
+        self.assertEqual(v.mem(0x0291, 0x0291)[0] & 0x80, 0)  # still unlocked
+        # CTRL-A with a shifted letter (C, K) does nothing; CTRL-A c clears
+        # the screen in the default colour with reverse off, and sends
+        # nothing on the line
+        peer.send("\x93Z")
+        wait_mem(0x0400, [0x9a])                      # Z, reverse, red
+        m = peer.mark()
+        v._cmd("keybuf \\x01\\xc3\\x01\\xcb")
+        v._cmd("x", wait=0.25)
+        time.sleep(3)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0] & 0x7f, 0x1a)   # still there
+        v._cmd("keybuf \\x01c")
+        v._cmd("x", wait=0.25)
+        wait_mem(0x0400, [0xa0])                      # screen's cursor, at home
+        self.assertEqual(v.mem(0x0286, 0x0286)[0] & 15, col0 & 15)
+        self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])     # reverse off
+        self.assertEqual({c & 15 for c in v.mem(0xd800, 0xdbe7)}, {col0 & 15})
+        self.assertEqual(set(v.mem(0x0401, 0x07e7)), {0x20})
+        peer.send("Y")                                # drawn plain at home
+        wait_mem(0x0400, [0x19])
+        self.assertEqual(v.mem(0xd800, 0xd800)[0] & 15, col0 & 15)
+        self.assertEqual(peer.text()[m:], "")
+        v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
+        v._cmd("x", wait=0.25)
+        v.wait_for("[screen is terminating]")
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 2)     # lowercase
+        self.assertEqual(v.mem(0x0291, 0x0291)[0], lock0)
+        self.assertEqual(v.mem(0x0286, 0x0286)[0], col0)
+        self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])     # reverse off
+        self.assertEqual(list(v.mem(0x00d4, 0x00d4)), [0])     # quote mode off
+        self.assertEqual(v.screen_lines()[0].strip(), "[screen is terminating]")
+
+    def test_ansi_without_p(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scransi"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertIn("usage: screen [-p] /dev/ttyS0", v.run("screen -x"))
+        col0 = v.mem(0x0286, 0x0286)[0] & 15
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("ANSI mode")
+        time.sleep(1)
+        # CTRL-A c: a clear screen, attributes back to the defaults; then Y
+        # is drawn plain, in the default colour, at home
+        peer.send("\x1b[5;5H\x1b[31;7mX")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400 + 164, 0x0400 + 164)[0] < 0x80:
+            time.sleep(0.5)
+        m = peer.mark()
+        v._cmd("keybuf \\x01c")
+        v._cmd("x", wait=0.25)
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400 + 164, 0x0400 + 164)[0] != 0x20:
+            time.sleep(0.5)
+        self.assertEqual(set(v.mem(0x0401, 0x07e7)), {0x20})
+        self.assertEqual({c & 15 for c in v.mem(0xd800, 0xdbe7)}, {col0})
+        peer.send("Y")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] in (0x20, 0xa0):
+            time.sleep(0.5)
+        self.assertLess(v.mem(0x0400, 0x0400)[0], 0x80)
+        self.assertNotEqual(v.mem(0x0400, 0x0400)[0], 0x20)
+        self.assertEqual(v.mem(0xd800, 0xd800)[0] & 15, col0)
+        self.assertEqual(peer.text()[m:], "")
+        # CTRL-A p: to PETSCII on a clear screen, C drawn at home by CHROUT
+        peer.send("\x1b[10;5HAB\x01pC")
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x03:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x03)
+        row9 = 0x0400 + 40 * 9
+        self.assertEqual(list(v.mem(row9 + 4, row9 + 5)), [0x20, 0x20])  # AB gone
+
+
+class ScreenPetsciiClears(unittest.TestCase):
+    """A BBS picture starts with several clears ($93), as Retrocampus'
+    gallery sends them: the KERNAL took ~57 ms for each, and at 9600 baud
+    the bytes behind four of them overflowed the receive ring and were lost
+    (rows of the picture ran together). screen -p clears the screen itself.
+    Run at normal speed: in warp mode the C64 always keeps up."""
+
+    def test_clears_lose_nothing(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrclr"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v._cmd("warp off")
+        self.assertIn("off", v._cmd("warp"))
+        v._cmd("x")
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(24)]
+        data = ("\x93\x93\r\x93\x8e\x92\r\x93" + "".join(rows)).encode("latin-1")
+        for i in range(0, len(data), 24):          # 9600 baud, as a modem sends
+            peer.conn.sendall(data[i:i + 24])
+            time.sleep(0.025)
+        want = [c - 0x40 if c >= 0x41 else c for c in "".join(rows).encode("latin-1")]
+        deadline = time.time() + 30
+        while time.time() < deadline and v.mem(0x0400 + 959, 0x0400 + 959) != want[-1:]:
+            time.sleep(0.5)
+        time.sleep(1)
+        got = v.mem(0x0400, 0x0400 + 959)
+        self.assertEqual(v.screen_lines()[:24], [r.lower() for r in rows])
+        self.assertEqual(got, want)
+        colour = v.mem(0x0286, 0x0286)[0] & 15
+        self.assertEqual([c & 15 for c in v.mem(0xdbc0, 0xdbe7)], [colour] * 40)  # cleared row 24
+
+
+class ScreenPetsciiWrap(unittest.TestCase):
+    """Retrocampus' logoff: 25 CRs at the bottom row, then a picture sent
+    without line ends, so the screen scrolls on every CR and on every
+    second wrap. The KERNAL's scroll (~30 ms a row) can't keep up at 9600
+    baud: the receive ring filled and bytes were lost. Now the kernel turns
+    RTS off when the ring is nearly full (VICE then stops reading its TCP
+    line) until screen has caught up. Sent all at once,
+    at normal speed: nothing may be lost."""
+
+    def test_wrapped_picture_loses_nothing(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrwrap"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v._cmd("warp off")
+        self.assertIn("off", v._cmd("warp"))
+        v._cmd("x")
+        v.type("screen -p /dev/ttyS0\n")
+        v.wait_for("PETSCII mode")
+        time.sleep(1)
+        n = 60
+        rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(n)]
+        peer.conn.sendall(("\r" * 25 + "".join(rows)).encode("latin-1"))
+        last = rows[-1].lower()
+        deadline = time.time() + 60
+        while time.time() < deadline and last not in v.screen_lines():
+            time.sleep(0.5)
+        time.sleep(1)
+        lines = v.screen_lines()
+        self.assertIn(last, lines)
+        end = lines.index(last)
+        self.assertGreaterEqual(end, 21)        # (the rest: the rows wrapped into)
+        self.assertEqual(lines[:end + 1], [r.lower() for r in rows[n - 1 - end:]])
+
+
+class ScreenWithLogin(unittest.TestCase):
+    """screen on a line where init's login also reads (a terminal, not a
+    modem): while screen holds the line in binary mode the login waits,
+    so what comes in reaches screen; after screen quits the login works."""
+
+    def test_screen_owns_the_line(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrlogin"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        peer.wait_for("login:")
+        v.wait_shell()
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        time.sleep(1)
+        m = peer.mark()
+        peer.send("hello\r")
+        v.wait_for("hello", after="k)quit")
+        time.sleep(2)
+        self.assertNotIn("login:", peer.text()[m:])   # the login read nothing
+        v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
+        v._cmd("x", wait=0.25)
+        v.wait_for("[screen is terminating]")
+        self.assertNotIn("+++", peer.text()[m:])      # no hangup on a terminal
+        self.assertIn("login", v.run("ps"))
+        m = peer.mark()
+        peer.send("\r")
+        peer.wait_for("login:", since=m)
+        peer.send("user\r")
+        peer.wait_for("$ ", since=m)
+        peer.send("echo works\r")
+        peer.wait_for("works", since=m)
+
+
+class ScreenBackgrounds(unittest.TestCase):
+    """ANSI backgrounds (CSI 40-47, 100-107 m) in screen: the C64 has one
+    background a screen, so such a cell is drawn reversed in the
+    background's colour, and erasing fills with reversed spaces. A
+    background equal to the screen's counts as none; under a background
+    CSI 7 m turns the cell back to plain."""
+
+    CTAB = [0, 2, 5, 9, 6, 4, 3, 15]           # ANSI 0-7 -> C64 colours
+
+    def cells(self, v, row, n):
+        a = 0x0400 + 40 * row
+        c = 0xd800 + 40 * row
+        return (list(v.mem(a, a + n - 1)), [b & 15 for b in v.mem(c, c + n - 1)])
+
+    def test_backgrounds(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrbg"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        time.sleep(1)
+        defcol = v.mem(0x0286, 0x0286)[0] & 15
+        scrbg = v.mem(0xd021, 0xd021)[0] & 15
+        same = self.CTAB.index(scrbg) if scrbg in self.CTAB else None
+        out = ("\x1b[2J\x1b[H\x1b[41mAb\x1b[0mc"         # row 0: red bg, then none
+               "\x1b[2;1H\x1b[42m\x1b[K"                 # row 1: erased in green
+               "\x1b[3;1H\x1b[33;7;44mQ\x1b[49mR"        # row 2: reversed under blue; 49
+               "\x1b[0m\x1b[4;1H\x1b[1;35;101mS")        # row 3: bright red bg wins
+        if same is not None:
+            out += "\x1b[0m\x1b[5;1H\x1b[4%dmZ" % same    # row 4: the screen's own bg
+        peer.send(out + "\x1b[0m\x1b[20;1H")
+        deadline = time.time() + 60
+        while time.time() < deadline and self.cells(v, 0, 3)[0] != [0xc1, 0x82, 0x03]:
+            time.sleep(0.5)
+        time.sleep(2)
+        self.assertEqual(self.cells(v, 0, 3), ([0xc1, 0x82, 0x03], [2, 2, defcol]))
+        self.assertEqual(self.cells(v, 1, 40), ([0xa0] * 40, [5] * 40))
+        self.assertEqual(self.cells(v, 2, 2), ([0x51, 0xd2], [6, 9]))
+        self.assertEqual(self.cells(v, 3, 1), ([0xd3], [10]))
+        if same is not None:
+            self.assertEqual(self.cells(v, 4, 1), ([0x5a], [defcol]))
+
+
+class ScreenHangup(unittest.TestCase):
+    """Leaving screen on a modem line hangs up: +++ between two guard
+    times, then ATH. (Real tcpser needs the guard times in real seconds,
+    so it is checked at normal speed by hand, not here in warp mode.)"""
+
+    def test_hangup_on_quit(self):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("scrhang"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit")
+        time.sleep(1)
+        m = peer.mark()
+        v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
+        v._cmd("x", wait=0.25)
+        end = peer.wait_for("ATH\r", since=m)
+        self.assertEqual(peer.text()[m:end], "+++ATH\r")
+        v.wait_for("[screen is terminating]")
+
+
+class IpAddr(unittest.TestCase):
+    """ipaddr asks a WiFi modem (Zimodem) for its address with ATI2 and
+    prints the dotted number in the answer; the peer here plays the
+    modem, its answers changed between runs."""
+
+    def test_answers(self):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ipaddr"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        # Zimodem echoes the command, then the address, then OK
+        peer.answers = {b"ATI2\r": b"ATI2\r\r\n192.168.1.42\r\n\r\nOK\r\n"}
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "192.168.1.42")
+        self.assertEqual(peer.text()[m:], "ATI2\r")          # nothing echoed back
+        # a Zimodem off WiFi answers 0.0.0.0: no network, as on Unix
+        peer.answers = {b"ATI2\r": b"ATI2\r\r\n0.0.0.0\r\n\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: network is down")
+        peer.answers = {b"ATI2\r": b"\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no address")
+        peer.answers = {b"ATI2\r": b"\r\nERROR\r\n"}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: the modem said ERROR")
+        peer.answers = {}
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no answer from the modem")
+        peer.answers = {b"ATI2\r": b"10.0.0.7\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr | cat"), "10.0.0.7")   # stdout is ours
+        # a process holding the line in binary mode (as screen does): busy
+        v.type("/test/cmfd hold &\n")
+        v.wait_for("held")
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "ipaddr: /dev/ttyS0: device busy")
+        self.assertEqual(peer.text()[m:], "")                 # nothing sent
+        pid = next(l for l in v.run("ps").splitlines() if l.endswith("cmfd")).split()[0]
+        v.run("kill " + pid)
+        self.assertEqual(v.run("ipaddr"), "10.0.0.7")         # free again
+
+    def test_not_a_modem_line(self):
+        peer = SerialPeer({b"\x1b[5n": b"\x1b[0n"})      # an ANSI terminal
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ipnomodem"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "ipaddr: no modem on /dev/ttyS0")
+        time.sleep(1)
+        self.assertNotIn("ATI2", peer.text()[m:])
+
+
+class ConmodeFd(unittest.TestCase):
+    """conmode with $80 in A acts on the terminal of the descriptor in X
+    (tests/progs/cmfd.s): a descriptor that isn't open or isn't a terminal
+    fails, the console works; plain conmode is unchanged (the shell)."""
+
+    def test_errors_and_the_console(self):
+        with Vice(copy_image("cmfd")) as v:
+            v.wait_shell()
+            self.assertEqual(v.run("/test/cmfd").splitlines(),
+                             ["/test/cmfd: fd7: bad file descriptor",
+                              "/test/cmfd: file: invalid argument",
+                              "console ok"])
+            self.assertEqual(v.run("echo still cooked"), "still cooked")
 
 
 class Talk(unittest.TestCase):
@@ -931,6 +1390,308 @@ class EchoOptions(unittest.TestCase):
         self.assertEqual(self.v.run("echo -ne x"), "-ne x")   # one option per argument
         self.assertEqual(self.v.run("echo - x"), "- x")
         self.assertEqual(self.v.run("echo -e"), "")
+
+
+def http_answer(page, status=b"200 OK", headers=b"Content-Type: text/html\r\n"):
+    """A web server's answer, then the modem's NO CARRIER when it closes."""
+    return (b"HTTP/1.0 " + status + b"\r\n" + headers + b"\r\n" + page +
+            b"\r\nNO CARRIER\r\n")
+
+
+def lmb_request(path, host=b"example.com"):
+    return (b"GET " + path + b" HTTP/1.0\r\nHost: " + host +
+            b"\r\nUser-Agent: LMB/1.0 [Lynx] breadbin\r\nConnection: close\r\n\r\n")
+
+
+LMB_PAGE = (b'<html><head><title>Test &amp; page</title>\n'
+            b'<script>var x = "<b>no</b>";</script><style>p{}</style></head>\n'
+            b'<body><!-- hidden --><h1>Welcome</h1>\n'
+            b'<p>Go to <a href="/about">About</a> or <a href="news.html">news</a>.\n'
+            b'<a href="#top">top</a> <a href="mailto:a@b.c">mail</a><br>'
+            b'caf\xc3\xa9 &lt;ok&gt; <a href=../up.html>up</a>\n'
+            b'<p>The quick brown fox jumps over the lazy dog and keeps on running.\n'
+            b'</body></html>')
+
+
+class LmbBase:
+    """lmb on a modem line: the peer plays the modem and the web server.
+    Its answers are keyed on the exact request, so a wrongly resolved link
+    gets no answer and the test fails."""
+
+    def boot(self, name, reu):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image(name), reu=reu, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        return v, peer
+
+    def top_row_reversed(self, v):
+        return all(c & 0x80 for c in v.mem(0x0400, 0x0427))
+
+
+class LmbDump(LmbBase, unittest.TestCase):
+    """lmb into a pipe: the page as text, then its links, resolved. Without
+    an REU, so /tmp (the link file) is on the boot disk."""
+
+    def test_page(self):
+        v, peer = self.boot("lmbdump", reu=False)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/d/intro.html"): http_answer(LMB_PAGE),
+        }
+        m = peer.mark()
+        out = v.run("lmb example.com/d/intro.html | cat", timeout=180)
+        self.assertEqual(out.splitlines(), [
+            "Test & page",
+            "Welcome",
+            "",
+            "Go to About[1] or news[2]. top mail",
+            "caf? <ok> up[3]",
+            "",
+            "The quick brown fox jumps over the lazy",
+            "dog and keeps on running.",
+            "",
+            "References:",
+            "[1] http://example.com/about",
+            "[2] http://example.com/d/news.html",
+            "[3] http://example.com/up.html",
+        ])
+        self.assertTrue(peer.text()[m:].startswith(
+            'ATDT"example.com:80"\rGET /d/intro.html HTTP/1.0\r\nHost: example.com\r\n'))
+        self.assertNotIn("lmb", v.run("ls /tmp"))           # its files are gone
+
+
+class LmbFollow(LmbBase, unittest.TestCase):
+    """On the console: the title as a reverse bar, following a link (the
+    relative href resolved against the page), B back, T reload, Q quit."""
+
+    def test_follow_and_back(self):
+        v, peer = self.boot("lmbfollow", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/d/intro.html"): http_answer(
+                b"<title>Start</title><p>See <a href='news.html'>news</a> and "
+                b"<a href=\"/about\">about</a>."),
+            lmb_request(b"/d/news.html"): http_answer(
+                b"<title>Today</title><p>Nothing happened."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com/d/intro.html\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+        self.assertTrue(self.top_row_reversed(v))           # padded to 40
+        self.assertIn("See news[1] and about[2].", v.screen())
+
+        m = peer.mark()
+        v.type("1\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/news.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Today")
+        self.assertTrue(self.top_row_reversed(v))
+
+        m = peer.mark()
+        v.type("b\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/intro.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+        v.type("b\n")                                       # nothing before it
+        v.wait_for("no page to go back to")
+
+        m = peer.mark()
+        v.type("t\n")                                       # the page again
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /d/intro.html HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Start")
+
+        v.type("q\n")
+        self.assertNotIn("lmb", v.run("ls /tmp"))           # its files are gone
+        # the line is cooked and free again: another lmb can have it
+        out = v.run("lmb example.com/d/news.html | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["Today", "Nothing happened."])
+
+
+LMB_FORM = (b'<title>Find</title><form action="/" method="get">Leap to: '
+            b'<input type=hidden name=k value=x>'
+            b'<input type="text" size="30" name="q"> '
+            b'<input type="submit" value="Go"></form>'
+            b'<form method=post action="/login"><input name="user"></form>'
+            b'<p><a href="/about">about</a>')
+
+
+class LmbForm(LmbBase, unittest.TestCase):
+    """A GET form's first text field is [_][n]: following it asks for the
+    words and sends them to the action as ?name=words. Hidden and submit
+    fields and POST forms are skipped."""
+
+    def test_search(self):
+        v, peer = self.boot("lmbform", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/find"): http_answer(LMB_FORM),
+            lmb_request(b"/?q=commodore+64"): http_answer(
+                b"<title>Results</title><p>Found it."),
+        }
+        out = v.run("lmb example.com/find | cat", timeout=180)
+        lines = out.splitlines()
+        self.assertIn("Leap to: [_][1]", lines)
+        self.assertIn("about[2]", lines)
+        self.assertIn("[1] ? http://example.com/?q=", lines)
+        self.assertIn("[2] http://example.com/about", lines)
+        self.assertNotIn("[3]", out)                        # no user field
+
+        v.type("clear\n")
+        v.type("lmb example.com/find\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertIn("Leap to: [_][1]", v.screen())
+        v.type("1\n")
+        v.wait_for("Search:")
+        v.type("\n")                                        # nothing: stay
+        v.wait_for("[End] #, url, Back, Quit:", timeout=60)
+        m = peer.mark()
+        v.type("1\n")
+        v.wait_for("Search:")
+        v.type("commodore 64\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn("GET /?q=commodore+64 HTTP/1.0", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Results")
+        v.type("q\n")
+
+
+class LmbRedirect(LmbBase, unittest.TestCase):
+    """A 301 is followed: the server has hung up, so no +++ATH; after a
+    second of silence the Location is dialled, an https one with ATDS and
+    port 443 (the modem does the TLS)."""
+
+    def test_redirect_to_https(self):
+        v, peer = self.boot("lmbredir", reu=True)
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/old"): http_answer(b"moved", b"301 Moved Permanently",
+                                              b"Location: https://secure.org/new\r\n"),
+            b'ATDS"secure.org:443"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/new", b"secure.org"): http_answer(b"<title>New</title>Here."),
+        }
+        m = peer.mark()
+        out = v.run("lmb http://example.com/old | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["New", "Here."])
+        sent = peer.text()[m:]
+        self.assertIn("GET /new HTTP/1.0\r\nHost: secure.org\r\n", sent)
+        self.assertNotIn("+++", sent)
+        self.assertNotIn("ATH", sent)
+        self.assertLess(sent.index("GET /old HTTP/1.0"), sent.index('ATDS"secure.org:443"\r'))
+
+
+class LmbPaging(LmbBase, unittest.TestCase):
+    """A long page stops after a screenful (RTS holds the rest); RETURN
+    shows the next one; a link followed mid-page hangs up first."""
+
+    def test_screenful_then_follow(self):
+        v, peer = self.boot("lmbpage", reu=True)
+        body = b'<a href="/next">next</a>' + b"".join(b"<p>Line %d" % i for i in range(1, 41))
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            lmb_request(b"/"): http_answer(b"<title>Long</title>" + body),
+            lmb_request(b"/next"): http_answer(b"<title>Next</title>Done."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com\n")
+        v.wait_for("#, url, Back, Quit, <RETURN>:", timeout=120)
+        s = v.screen()
+        self.assertEqual(v.screen_lines()[0], "Long")
+        self.assertIn("next[1]", s)
+        self.assertIn("Line 10", s)
+        self.assertNotIn("Line 11", s)                      # waits for RETURN
+
+        v.type("\n")
+        v.wait_for("Line 22", timeout=120)
+        time.sleep(2)
+        self.assertNotIn("Line 23", v.screen())
+
+        m = peer.mark()
+        v.type("1\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Next")
+        sent = peer.text()[m:]
+        self.assertLess(sent.index("+++ATH\r"), sent.index('ATDT"example.com:80"\r'))
+        self.assertIn("GET /next HTTP/1.0", sent)
+        v.type("q\n")
+        v.wait_for(" $")
+
+
+class LmbHangup(LmbBase, unittest.TestCase):
+    """The server hangs up while lmb waits at the prompt mid-page: the rest
+    of the page and the modem's NO CARRIER are held by RTS. Following a link
+    or quitting must drop all of it, or the next dial takes it for the
+    modem's answer (an N line: "connection failed", while the modem
+    connects). The modem, back in command mode, answers +++ATH with ERROR."""
+
+    def start(self, name, nlines, closed):
+        v, peer = self.boot(name, reu=True)
+        body = b'<a href="/next">next</a>' + b"".join(
+            b"No. %d<br>\r\n" % i for i in range(1, nlines + 1))   # N lines
+        page = http_answer(b"<title>Long</title>" + body)
+        if not closed:                    # the call is still up
+            page = page[:-len(b"\r\nNO CARRIER\r\n")]
+        peer.answers = {
+            b'ATDT"example.com:80"\r': b'ATDT"example.com:80"\r\r\nCONNECT 9600\r\n',
+            b"+++ATH\r": (b"+++ATH\r\r\nERROR\r\n" if closed
+                          else b"\r\nOK\r\nATH\r\r\nOK\r\n"),
+            lmb_request(b"/"): page,
+            lmb_request(b"/next"): http_answer(b"<title>Next</title>Done."),
+        }
+        v.type("clear\n")
+        v.type("lmb example.com\n")
+        v.wait_for("#, url, Back, Quit, <RETURN>:", timeout=120)
+        time.sleep(2)                     # all of the answer is on its way
+        return v, peer
+
+    def follow(self, name, nlines):
+        v, peer = self.start(name, nlines, closed=True)
+        v.type("1\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertEqual(v.screen_lines()[0], "Next")
+        self.assertIn("Done.", v.screen())
+        v.type("q\n")
+        v.wait_for(" $")
+
+    def test_follow_after_server_hung_up(self):
+        self.follow("lmbhup1", 40)
+
+    def test_follow_after_server_hung_up_long_rest(self):
+        self.follow("lmbhup2", 300)            # far more than the ring holds
+
+    def quit(self, name, closed):
+        v, peer = self.start(name, 300, closed)
+        v.type("q\n")
+        v.wait_for(" $", timeout=120)
+        self.assertNotIn("lmb", v.run("ls /tmp"))
+        # nothing of the old call is left on the line
+        out = v.run("lmb example.com/next | cat", timeout=180)
+        self.assertEqual(out.splitlines(), ["Next", "Done."])
+
+    def test_quit_after_server_hung_up(self):
+        self.quit("lmbhup3", closed=True)
+
+    def test_quit_call_still_up(self):
+        self.quit("lmbhup4", closed=False)
+
+    def test_failed_link_mid_page_keeps_lmb(self):
+        """A link that fails from a page shown in part goes back to the
+        prompt; lmb does not end."""
+        v, peer = self.start("lmbhup5", 40, closed=True)
+        peer.answers[b'ATDT"example.com:80"\r'] = b'ATDT"example.com:80"\r\r\nBUSY\r\n'
+        v.type("1\n")
+        v.wait_for("connection failed", timeout=120)
+        v.wait_for("Back, Quit:", timeout=60)
+        v.type("q\n")
+        v.wait_for(" $")
 
 
 if __name__ == "__main__":

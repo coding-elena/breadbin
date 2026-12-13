@@ -12,12 +12,12 @@ does, `docs/programming.md` for the system calls and memory map, and
 - `src/lib/` the user library linked into programs
 - `include/breadbin.inc` system call numbers and constants for programs
 - `rootfs/` files copied onto the boot disk (`/etc/help`, `/etc/passwd`, ...)
-- `tools/` `mkimage.py` (builds the disk image), `cx.py` (relocatable executables), `ptest.py` (parallel test runner), `vicetest.py`
+- `tools/` `mkimage.py` (builds the disk image), `cx.py` (relocatable executables), `ptest.py` (parallel test runner), `vicetest.py`, `runfast.py` (`make run-fast`)
 - `tests/` VICE system tests (`test_*.py`) and test programs (`progs/`)
 
 ## Build and test
 
-- `make` builds `build/breadbin.d64` and prints the blocks free. `make run` / `make run-reu` boot it in VICE.
+- `make` builds `build/breadbin.d64` and prints the blocks free. `make run` / `make run-reu` boot it in VICE; `make run-fast` boots in a few seconds (warp until the login prompt).
 - After a change, run only the tests for that change:
   `make build/breadbin-test.d64 && python3 -m unittest -v tests.test_features.Touch`
   (or one test: `tests.test_x.Class.test_y`). Each class boots its own VICE.
@@ -55,6 +55,9 @@ does, `docs/programming.md` for the system calls and memory map, and
   too: an NMI inside a timed transfer corrupts it. It costs kernel RAM only one `jsr` per hook: its code lives in
   `$02A7-$02FF`, the cassette buffer (`$0334-$03FF`), the end of the jump table page and under the ROM (`tcall`).
   Keep it that way, and never follow a free slot's parent (`tty_of`): stale parent slots can form a loop.
+  The cassette buffer is full (1 byte left): new hook code goes under the ROM.
+  An NMI with ACIA status bit 7 clear is not always RESTORE: one taken while `tty_nmi` serves the chip (`t_busy`)
+  or during a disk hold is a late ACIA NMI. Treating it as RESTORE kills the running console program.
 - **Waiting for a bus pulse:** a fast drive (a 1581) holds CLK for only ~30 cycles at the talk turnaround. A wait for a
   pulse must poll in a tight loop (`bit PRA` / `bvc`, about 11 cycles a pass) and check its timeout only every few
   hundred passes; a loop that calls a routine on every pass misses the pulse and the C64 and the drive deadlock.
