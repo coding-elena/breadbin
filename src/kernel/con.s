@@ -260,6 +260,9 @@ con_escape:
 .export sys_conmode, con_release
 sys_conmode:
         jsr tty_cmhook      ; stdin on the serial line: its mode (tty.s)
+        asl a
+        bmi @inval          ; $40: a line operation, not for the console
+        lsr a
         and #3
         sta con_raw
         ldx cur
@@ -270,6 +273,9 @@ sys_conmode:
         sta lb_rpos
         sta lb_ready
         clc
+        rts
+@inval: lda #EINVAL
+        sec
         rts
 
 ; con_release: A = pid of an exiting process; drop raw mode it set

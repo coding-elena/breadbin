@@ -277,7 +277,9 @@ class Vice:
             return
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         labels = {}
-        with open(os.path.join(root, "build", "kernel.lbl")) as f:
+        lbl = {"up9600": "kernel-up9600.lbl", "u64": "kernel-u64.lbl"}.get(
+            os.environ.get("BB_SERIAL"), "kernel.lbl")
+        with open(os.path.join(root, "build", lbl)) as f:
             for line in f:
                 _, addr, name = line.split()[:3]
                 labels[name.lstrip(".")] = int(addr, 16)

@@ -62,6 +62,14 @@ This assembles the kernel and every program in `src/bin/`, and packs them with t
 | `build/breadbin.prg` | the kernel alone (the disk's boot file) |
 | `build/root/bin/*` | the programs, as relocatable CX executables |
 
+**Which disk do I need?** One build per way of getting online; the rest of the system is the same on all of them:
+
+| Build | Disks | For |
+|-------|-------|-----|
+| `make` | `build/breadbin.d64`, `.d81` | a SwiftLink or Turbo232 card (or VICE's ACIA) with a Hayes modem: tcpser, wifitcpser, Zimodem, an Ultimate's modem |
+| `make up9600` | `build/breadbin-up9600.d64`, `.d81` | a WiFi SIXFOUR card on the userport |
+| `make u64` | `build/breadbin-u64.d64`, `.d81` | an Ultimate 64 or Ultimate-II+: `telnet`, `fetch`, `lmb` and `ipaddr` go through the Ultimate's own network (its command interface), no modem needed |
+
 `make clean` removes `build/`. To add a program, drop a new `src/bin/name.s` in and run `make`: it is built automatically and lands in `/bin`.
 
 ### Run
@@ -83,7 +91,7 @@ Breadbin is tested in VICE, and a contributor runs it on an Ultimate 64 and an U
 | Setup | Status | How |
 |-------|--------|-----|
 | Real 1541 or 1571 | should work | Write the image to a floppy: from a PC with a ZoomFloppy or XUM1541 and OpenCBM (`d64copy build/breadbin.d64 8`), or on the C64 with a copier such as DraCopy. |
-| Ultimate 64, 1541 Ultimate-II+ | works (Ultimate 64 and 64-II) | Mount `breadbin.d64` on drive 8. Its REU (512 KB or more) gives you `/tmp`. Writes go into the mounted image: save it back, or turn on write-back, to keep them. |
+| Ultimate 64, 1541 Ultimate-II+ | works (Ultimate 64 and 64-II) | Mount `breadbin.d64` on drive 8. Its REU (512 KB or more) gives you `/tmp`. Writes go into the mounted image: save it back, or turn on write-back, to keep them. Its modem works with `screen`, `fetch` and `lmb` (no https); for `ipaddr`, turn on its command interface. The U64 disk (`make u64`) uses that interface for the network instead of the modem. These parts are tested in an emulator only. |
 | Pi1541 | should work | It emulates the 1541's hardware, so it behaves like a real drive. |
 | SD2IEC | untested | Mount the image (`CD:breadbin.d64`). It depends on the firmware handling the block commands on `.d64` images. |
 | Kung Fu Flash | needs a drive 8 | It can start the boot program, and it is out of the way once Breadbin runs ([#15](https://github.com/kpatr1981/breadbin/issues/15)). But everything else is on `breadbin.d64`, which must be on drive 8 (a 1541, Pi1541 or SD2IEC); without it the kernel stops with `no breadbin disk`. |
@@ -124,7 +132,7 @@ format 9 c64fs             (or: format 9 cbm name - erases drive 9)
 theme c64
 ```
 
-At the `login:` prompt, type `root` or `user`; neither has a password until you set one with `passwd`.
+At the `login:` prompt, type `root` or `user`; neither has a password until you set one with `passwd`. On a modem line, which anyone who can call reaches, only accounts with a password can log in.
 
 **A second user over a serial line.** With a SwiftLink or Turbo232 cartridge, `init` also runs a `login` on `/dev/ttyS0` (9600 baud, 8N1), and someone at a PC terminal can work alongside the person at the C64. In VICE the line is a TCP connection: start `socat -,raw,echo=0 tcp-listen:25232`, then `make run-tty`. Files have no owners yet, so every user can change every file. The two users can chat with `talk`: one types `talk`, the other answers with `talk`, and each line goes straight to the other screen until either side presses CTRL-D. [docs/terminal.md](docs/terminal.md) has the details.
 
@@ -136,17 +144,21 @@ On a C64 keyboard, `|` is **SHIFT + `-`**, and RUN/STOP interrupts the running c
 
 ## Network, BBS and Internet
 
+**A WiFi modem on the userport.** `make up9600` builds the same system for a WiFi SIXFOUR card instead of a SwiftLink: the card dials out for `screen`, `fetch` and `lmb`, and whoever connects to it gets `login:` (accounts with a password only). Set the card to 9600 baud first; see [docs/terminal.md](docs/terminal.md). Tested in VICE (`make run-up9600`), not on a real card yet.
+
+**The Ultimate's own network.** `make u64` builds the disk for an Ultimate 64 or Ultimate-II+: `telnet`, `fetch`, `lmb` and `ipaddr` open their TCP connections through the Ultimate's command interface, with no modem and no serial line. Turn the command interface on in the Ultimate's menu; at boot Breadbin says `uci: enabled` (`fastfetch` shows it too). There is no https on it (`lmb -p` and a proxy can do it), and no incoming calls: `screen` and logins on the line still use the Ultimate's modem emulation. See [docs/terminal.md](docs/terminal.md#the-ultimate-64-disk-the-u64-build). Tested with a simulated Ultimate and in VICE (which has no command interface), not on a real Ultimate yet.
+
 **Getting online.** With a SwiftLink or Turbo232 serial card and a Hayes-compatible WiFi modem, Breadbin can reach TCP services through `/dev/ttyS0`. In VICE, [wifitcpser](https://github.com/coding-elena/wifitcpser) emulates the modem on the host computer, using the host's Internet connection. Start it before booting Breadbin:
 
 ```sh
 python3 wifitcpser.py -v 25232 -s 9600 --ssid free
 ```
 
-Configure VICE's serial card for IP232 at `127.0.0.1:25232`, at 9600 baud, 8N1. Breadbin checks for a modem at boot. `ipaddr` shows the modem's IP address. This is modem-based access, not a TCP/IP stack running on the C64. See the wifitcpser README for modem and emulator settings.
+Configure VICE's serial card for IP232 at `127.0.0.1:25232`, at 9600 baud, 8N1. Breadbin checks for a modem at boot. `ipaddr` shows the modem's IP address (on an Ultimate, the Ultimate's own: turn on its command interface). This is modem-based access, not a TCP/IP stack running on the C64. See the wifitcpser README for modem and emulator settings.
 
-**Calling a BBS.** `screen /dev/ttyS0` or `screen -p /dev/ttyS0` for C64 BBS, opens the serial terminal. Type `AT` to check that the modem answers `OK`, then dial a TCP BBS with a Hayes command such as `ATDT"bbs.example.org:23"` (replace the example host and port with those of the BBS). After `CONNECT`, use the BBS as you would with a serial modem. [docs/terminal.md](docs/terminal.md) has the serial terminal details.
+**Calling a BBS.** `telnet bbs.example.org 6400` calls a BBS or a telnet host, as on Unix: it dials, answers the telnet options a server sends, and hangs up with CTRL-A k; `telnet -p` is for C64 (PETSCII) BBSes. `screen /dev/ttyS0` is a plain ANSI terminal on the serial line, for a cable or a modem driven by hand (CTRL-A h hangs up). `telnet @20` dials entry 20 of `/etc/phonebook`, which comes with C64 BBSes and old-school hosts such as Telehack and SDF's public access Unix. [docs/terminal.md](docs/terminal.md) has the serial terminal details.
 
-**Browsing the web.** With a modem on the serial line, `fetch example.com/page.html` gets a web page and prints it, headers included. `fetch https://example.com/page.html` works too with a modem that does the encryption (wifitcpser, Zimodem); neither checks that the site is genuine unless wifitcpser runs with `--verify-tls`, so don't send passwords this way. `lmb example.com` is a line mode browser, after CERN's first one: the page as text wrapped at 39 columns, its title in a reverse bar on the top row, each link numbered `[n]`. At its prompt a number follows that link, `B` goes back, `H` home, `L` lists the links, `T` loads the page again, anything else is an address to go to, `Q` quits; RETURN shows the next screenful. A search box (the first text field of a form sent with GET, as on FrogFind) shows as `[_][n]`: following it asks `Search:` and sends the words to the form. Into a pipe or a file (`lmb example.com | more`) it prints the whole page, then its links. Redirects are followed, http to https too. It says it is `LMB/1.0 [Lynx] breadbin`: sites for old computers such as FrogFind look for Lynx to send their plain pages. [docs/lmb.md](docs/lmb.md) has the details.
+**Browsing the web.** With a modem on the serial line, `fetch example.com/page.html` gets a web page and prints it, headers included. `fetch https://example.com/page.html` works too with a modem that does the encryption (wifitcpser, Zimodem); neither checks that the site is genuine unless wifitcpser runs with `--verify-tls`, so don't send passwords this way. The modem in an Ultimate 64 or Ultimate-II can't encrypt, so there is no https with it. `lmb example.com` is a line mode browser, after CERN's first one: the page as text wrapped at 39 columns, its title in a reverse bar on the top row, each link numbered `[n]`. At its prompt a number follows that link, `B` goes back, `H` home, `L` lists the links, `T` loads the page again, anything else is an address to go to, `Q` quits; RETURN shows the next screenful. A search box (the first text field of a form sent with GET, as on FrogFind) shows as `[_][n]`: following it asks `Search:` and sends the words to the form. Into a pipe or a file (`lmb example.com | more`) it prints the whole page, then its links. Redirects are followed, http to https too. It says it is `LMB/1.0 [Lynx] breadbin`: sites for old computers such as FrogFind look for Lynx to send their plain pages. [docs/lmb.md](docs/lmb.md) has the details.
 
 Try `lmb frogfind.com` or `lmb https://protoweb.org/` for sites suited to old browsers.
 
@@ -157,7 +169,7 @@ python3 timebackproxy.py --source auto --date 1994 --textmode --petscii
 python3 wifitcpser.py -v 25232 -s 9600 --ssid free --proxy 127.0.0.1:8888
 ```
 
-Run the two programs in separate terminals. From Breadbin, type `lmb http://www.yahoo.com/` or `lmb http://www.geocities.com/`. No proxy setting is needed in lmb: wifitcpser routes ordinary HTTP calls through TimeBackProxy. Visit `http://snapshot/1997` to change the requested archive year and return to the last page. Use plain HTTP addresses for archived browsing; HTTPS calls bypass the proxy. Not every old page has a surviving capture. [docs/lmb.md](docs/lmb.md) and the TimeBackProxy README have the details.
+Run the two programs in separate terminals. From Breadbin, type `lmb http://www.yahoo.com/` or `lmb http://www.geocities.com/`. No proxy setting is needed in lmb: wifitcpser routes ordinary HTTP calls through TimeBackProxy. To go without that option, on a real C64 or for `https://` addresses, put the proxy's address in `/etc/proxy` (`echo 192.168.1.10:8888 > /etc/proxy`) and use `lmb -p`. Visit `http://snapshot/1997` to change the requested archive year and return to the last page. Without `-p` use plain HTTP addresses for archived browsing; HTTPS calls bypass the proxy. Not every old page has a surviving capture. [docs/lmb.md](docs/lmb.md) and the TimeBackProxy README have the details.
 
 ## Disks
 
@@ -171,7 +183,7 @@ The boot disk is mounted at `/`. More drives work too: put a disk in drive 9, 10
 
 ## Commands
 
-`sh` `init` `login` `ls [-l] [-a]` `cat` `echo [-n] [-e]` `grep [-v] [-c]` `wc` `head [-n]` `tail [-n]` `sort [-r]` `tee [-a]` `more` `edit` `touch` `cp` `mv` `rm` `mkdir` `rmdir` `pwd` `stat` `hexdump` `ps` `htop` `kill [-sig]` `sleep` `free` `df` `mount` `umount` `format` `fsck [-f] [dir]` `sync` `uptime` `date [yyyy-mm-dd] [hh:mm[:ss]]` `uname [-a]` `version` `fastfetch` `whoami` `who` `passwd` `talk [user]` `mail [-a] [-c] [user]` `screen [-p] /dev/ttyS0` `ipaddr` `fetch address[/page]` `lmb address[/page]` `theme` `help` `clear` `count` `basic` `as` `chess` `tetris`
+`sh` `init` `login` `ls [-l] [-a]` `cat` `echo [-n] [-e]` `grep [-v] [-c]` `wc` `head [-n]` `tail [-n]` `sort [-r]` `tee [-a]` `more` `edit` `touch` `cp` `mv` `rm` `mkdir` `rmdir` `pwd` `stat` `hexdump` `ps` `htop` `kill [-sig]` `sleep` `free` `df` `mount` `umount` `format` `fsck [-f] [dir]` `sync` `uptime` `date [yyyy-mm-dd] [hh:mm[:ss]]` `uname [-a]` `version` `fastfetch` `whoami` `who` `passwd` `talk [user]` `mail [-a] [-c] [user]` `screen /dev/ttyS0` `telnet [-p] host [port]` `stty [-F /dev/ttyS0] [speed|sane]` `ipaddr` `serial [speed N | save]` `mgetty` `fetch address[/page]` `lmb [-p] address[/page]` `theme` `help` `clear` `count` `basic` `as` `chess` `tetris`
 
 `echo -n` leaves out the final newline (each option is a separate argument: `echo -n -e`, not `-ne`). `echo -e` turns `\n` (newline), `\e` (ESC), `\b` (backspace), `\a` (bell: a beep), `\xHH` (a byte in hex, one or two digits) and `\\` (a backslash) into their bytes and prints any other backslash as typed; ESC starts the console sequences listed in [docs/terminal.md](docs/terminal.md), so `echo -e "\eRhi\er"` prints in reverse video. On the C64 keyboard the backslash is the £ key.
 
@@ -230,7 +242,7 @@ Breadbin is not the first Unix-like system for 6502 machines. It shares no code 
 ## Tests
 
 ```sh
-make test-host   # image builder and relocation tool (fast, no VICE needed)
+make test-host   # image builder, relocation tool, the U64 disk's network programs on a simulated Ultimate (fast, no VICE needed)
 make test        # boots VICE and drives the shell (slow, ~30 min in parallel)
 make test-ntsc   # the same system tests on an NTSC machine
 make test-openroms  # the same system tests under the MEGA65 Open ROMs

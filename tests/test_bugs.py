@@ -10,7 +10,13 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 from vicetest import Vice, scratch_file  # noqa: E402
 import mkimage  # noqa: E402
 
-IMAGE = os.path.join(ROOT, "build", "breadbin-test.d64")
+# BB_SERIAL=up9600 (make test-up9600): the same tests on the UP9600 kernel;
+# BB_SERIAL=u64 (make test-u64): on the U64 disk, whose line is the ACIA's
+BUILD = os.environ.get("BB_SERIAL", "acia")
+SERIAL = "acia" if BUILD == "u64" else BUILD
+IMAGE = os.path.join(ROOT, "build", {"up9600": "breadbin-up9600-test.d64",
+                                     "u64": "breadbin-u64-test.d64"}.get(BUILD, "breadbin-test.d64"))
+KLBL = {"up9600": "kernel-up9600.lbl", "u64": "kernel-u64.lbl"}.get(BUILD, "kernel.lbl")
 PRG = os.path.join(ROOT, "build", "breadbin.prg")
 
 

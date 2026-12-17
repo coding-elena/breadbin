@@ -27,9 +27,19 @@
 PRA      = $dd00        ; out: bit 3 ATN, 4 CLK, 5 DATA (1 = pull low)
                         ; in:  bit 6 CLK, 7 DATA (1 = released)
 CIA2_ICR = $dd0d
+.ifdef UP9600
+TB_LO    = $dd04        ; CIA2 timer A, one-shot: bus timeouts (timer B is
+TB_HI    = $dd05        ; the UP9600 receive clock: docs/design-userport.md)
+TB_CR    = $dd0e        ; ($19: bits 6 and 1 stay 0: SDR in, nothing on PB6)
+TB_ICR   = $01          ; its NMI bit
+JIFFY    = $02          ; CIA 1 ICR bit of the jiffy: timer B
+.else
 TB_LO    = $dd06        ; CIA2 timer B, one-shot: bus timeouts
 TB_HI    = $dd07
 TB_CR    = $dd0f
+TB_ICR   = $02
+JIFFY    = $01          ; CIA 1 ICR bit of the jiffy: timer A (the KERNAL's)
+.endif
 
 .segment "ZEROPAGE"
 ie_lim:  .res 1         ; a wait's limit, in 256 jiffies (/bin/format: more)
@@ -48,8 +58,33 @@ ie_x:    .res 1
 .segment "CODE"
 .segment "INIT"         ; boot only (kernel.cfg)
 iec_init:
-        lda #$02            ; timer B must never raise an NMI
+        lda #TB_ICR         ; the timeout timer must never raise an NMI
         sta CIA2_ICR
+.ifdef UP9600
+        ; the UP9600 needs CIA 1 timer A to send (tty.s), so the jiffy
+        ; moves to timer B, at the KERNAL's rate. Here, before the first
+        ; bus step: ie_tick and ie_poll count timer B's jiffies from now.
+        php
+        sei
+        ldx #<$4295         ; NTSC ($02A6 = 0)
+        ldy #>$4295
+        lda $02a6
+        beq @nt
+        ldx #<$4025         ; PAL
+        ldy #>$4025
+@nt:    stx $dc06
+        sty $dc07
+        lda #$01            ; timer A's IRQ off
+        sta $dc0d
+        lda #$11            ; timer B: load, continuous, start
+        sta $dc0f
+        lda #$82            ; timer B's IRQ on
+        sta $dc0d
+        lda $dd02           ; PA2 (TXD) an input: CIA 1's SP1 drives the
+        and #$fb            ; line through the M-5 bridge. As an output it
+        sta $dd02           ; would hold TXD low whenever a read-modify-
+        plp                 ; write of PRA read it while SP1 sent a 0
+.endif
         lda #0
         sta ie_full
         sta ie_eoi
@@ -323,11 +358,27 @@ ie_release:
 ; them there for many jiffies. Count each jiffy that passes, as the IRQ
 ; would have (reading the timer flag acknowledges it, so the IRQ doesn't
 ; run for it). Keeps X and Y.
+; UP9600: the jiffy is timer B, and the 6526 loses timer B's flag when the
+; ICR is read in the cycle before it runs out (VICE emulates this): the
+; tight bus loops lost ~1.4% of the jiffies. So timer B's last 24 cycles are
+; waited out first, as in the IRQ (up_icr). Leaving it to the next poll
+; isn't enough: in a block read that can be more than a jiffy away.
 .export ie_tick
 ie_tick:
+.ifdef UP9600
+        lda $dc07
+        bne @rd
+        lda $dc06
+        cmp #24
+        bcc ie_tick
+@rd:    lda $dc0d
+        and #JIFFY          ; CIA 1 timer B ran out
+        beq ie_r
+.else
         lda $dc0d
         lsr a               ; bit 0: CIA 1 timer A ran out
         bcc ie_r
+.endif
 ie_jiffy:
         txa
         pha
@@ -351,9 +402,21 @@ ie_arm:
 
 ; ie_poll: ie_tick, and carry set once the wait's time is up. Keeps X, Y.
 ie_poll:
+.ifdef UP9600
+        lda $dc07           ; (as in ie_tick)
+        bne @rd
+        lda $dc06
+        cmp #24
+        bcc ie_poll
+@rd:    clc                 ; no jiffy: carry clear
+        lda $dc0d
+        and #JIFFY
+        beq ie_r
+.else
         lda $dc0d
         lsr a
         bcc ie_r            ; no jiffy (carry clear)
+.endif
         jsr ie_jiffy
         lda ticks+1
         cmp ie_end

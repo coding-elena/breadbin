@@ -1,8 +1,12 @@
 ; theme [name]: set screen colours (saved in /etc/theme, applied at boot)
+; and the console's lowercase charset, locked: a program stopped with
+; RUN/STOP (screen -p) may have left the uppercase one
 .include "../../include/breadbin.inc"
 .import print, eprint, argn
 .importzp lp1, lp2
 fd = $23
+KV_LOCK  = $0291         ; KERNAL: bit 7 = charset switching locked
+VIC_D018 = $d018         ; bit 1: lowercase charset
 .segment "CODE"
 start:  lda #1
         jsr argn
@@ -104,7 +108,19 @@ apply:  lda #ESC
         lda #0
         sta r1+1
         lda #1
-        jmp SYS_WRITE
+        jsr SYS_WRITE
+        lda #1              ; the C64's screen only, not from a serial login
+        jsr SYS_ISATTY      ; X = 0 console, 1 serial line
+        bcs @x
+        txa
+        bne @x
+        lda VIC_D018
+        ora #2
+        sta VIC_D018
+        lda #$80
+        sta KV_LOCK
+@x:     lda #0
+        jmp SYS_EXIT
 
 ; find: A/X = name -> X = theme index, carry clear if known
 find:   sta lp1

@@ -7,8 +7,9 @@
 ; The network is the Hayes modem line (wifitcpser/tcpser or a real modem) on
 ; /dev/ttyS0, as for screen: fetch dials ATDT"<address>:80" (for https
 ; ATDS"<address>:443": the modem does the TLS, as Zimodem and wifitcpser
-; do; the quotes keep the T or S out of the address), waits for
-; CONNECT, sends a minimal HTTP/1.0 request and copies what comes back
+; do; the quotes keep the T or S out of the address). On a UP9600 line
+; the modem is a WiFi SIXFOUR card: ATDT<address>:80, no quotes, and no
+; https; the same for the modem in an Ultimate 64 or Ultimate-II. It waits for CONNECT, sends a minimal HTTP/1.0 request and copies what comes back
 ; to stdout, as it is (headers included), until the modem reports
 ; NO CARRIER (the server closed the connection). The NO CARRIER itself
 ; is not printed. If the line is silent for IDLE_TICKS (about 30 s) the
@@ -17,6 +18,11 @@
 ; The line is open with O_NONBLOCK and in binary mode (conmode 2 on its
 ; descriptor), as in screen. Both end with the process.
 ;
+; The U64 disk's fetch (assembled with UCI) has no modem: the Ultimate
+; opens the TCP connection itself (ucinet.s, when the kernel found its
+; command interface at boot), and the page ends when the server closes
+; it. No https: no Ultimate firmware does TLS.
+;
 ; Exit codes: 0 the page was read, 1 usage, no modem, line error,
 ; connection failed or timed out.
 ;
@@ -24,8 +30,13 @@
 
 .include "../../include/breadbin.inc"
 .import eprint, argn, perr
+.ifdef UCI
+.import uci_open, uci_read, uci_write, uci_close, uci_err
+UBUF   = 512            ; read at once from the Ultimate
+.endif
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
+PLAIN  = $18            ; bit 4 a WiFi SIXFOUR, bit 3 an Ultimate's
 GUARD  = 70             ; jiffies of silence around +++ (more than 1 s)
 BUFSZ  = 64
 STEP   = 5              ; jiffies slept when the line has nothing
@@ -85,12 +96,57 @@ start:  lda argc
         sec
         sbc alen
         sta plen
+.ifdef UCI
+        lda TTY_ON          ; the Ultimate's command interface, found at boot
+        and #TTY_UCI
+        bne @on
+        lda #<s_ucioff
+        ldx #>s_ucioff
+        jmp fail
+@on:    lda secure
+        beq @host
+        lda #<s_notls
+        ldx #>s_notls
+        jmp fail
+@host:  ldy #0              ; cmd = the address, 0-terminated
+@hc:    lda (ptr),y
+        sta cmd,y
+        iny
+        cpy alen
+        bne @hc
+        lda #0
+        sta cmd,y
+        setr0 cmd
+        lda #80
+        ldx #0
+        jsr uci_open
+        bcc request
+        pha                 ; "fetch: <why>" (unknown host, ...)
+        lda #<s_pre
+        ldx #>s_pre
+        jsr eprint
+        pla
+        jsr uci_err
+        jsr eprint
+        lda #<s_nlz
+        ldx #>s_nlz
+        jmp fail
+.else
         bit TTY_ON          ; a modem line only (bit 6 -> V)
         bvs @modem
         lda #<s_nomodem
         ldx #>s_nomodem
         jmp fail
-@modem: setr0 s_dev
+@modem: lda TTY_ON
+        and #PLAIN
+        sta six
+        beq @dev
+        lda secure
+        beq @dev
+        lda #<s_notls
+        ldx #>s_notls
+        jmp fail
+@dev:   setr0 s_dev
         lda #O_RDWR | O_NONBLOCK
         jsr SYS_OPEN
         bcc @open
@@ -116,16 +172,20 @@ start:  lda argc
         beq @hh
         lda #'S'
         sta cmd+3
-@hh:    ldy #0
+@hh:    ldx #5
+        lda six
+        beq @q
+        dex                 ; (over the quote)
+@q:     ldy #0
 @cp:    lda (ptr),y
-        sta cmd+5,y
+        sta cmd,x
+        inx
         iny
         cpy alen
         bne @cp
-        tya
-        clc
-        adc #5
-        tax
+        ldy #s_80n - s_80
+        lda six
+        bne @sf
         ldy #0
         lda secure
         beq @sf
@@ -194,7 +254,7 @@ start:  lda argc
         sta inl
         bne @nx
 @eol:   ldx inl
-        bne @conn           ; the CONNECT line is complete
+        bne request         ; the CONNECT line is complete
         ldx #1
         stx bol
 @nx:    iny
@@ -205,8 +265,11 @@ start:  lda argc
         ldx #>s_nocon
         jmp fail
 
+.endif
+
 ; --- connected: the request
-@conn:  lda #<s_get
+request:
+        lda #<s_get
         ldy #>s_get
         ldx #s_get_n
         jsr putp
@@ -236,6 +299,42 @@ start:  lda argc
         ldx #s_end_n
         jsr putp
 
+.ifdef UCI
+; --- the page: as it comes, until the server closes the connection
+        settmo IDLE_TICKS
+urecv:  setr0 ubuf
+        lda #<UBUF
+        sta r1
+        lda #>UBUF
+        sta r1+1
+        jsr uci_read
+        bcs ufin            ; closed: the end
+        sta r1
+        stx r1+1
+        ora r1+1
+        bne @gd
+        jsr tick            ; nothing yet
+        bcs @idle
+        lda #STEP
+        ldx #0
+        jsr SYS_SLEEP
+        jmp urecv
+@gd:    setr0 ubuf          ; -> stdout
+        lda #1
+        jsr SYS_WRITE
+        settmo IDLE_TICKS
+        jmp urecv
+@idle:  jsr uci_close
+        jsr nl
+        lda #<s_notime
+        ldx #>s_notime
+        jmp fail
+ufin:   jsr uci_close
+        jsr nl              ; the page may not end with a newline
+        lda #0
+        jmp SYS_EXIT
+
+.else
 ; --- the page: ibuf[0..m-1] holds the m last bytes that may be the start
 ; of the modem's "NO CARRIER" (they are not written until it is known
 ; that they are not); a new read goes after them
@@ -330,12 +429,15 @@ finish: jsr nl              ; the page may not end with a newline
         lda #0
         jmp SYS_EXIT
 
+.endif
+
 ; fail: the message at A/X on stderr, exit code 1
 fail:   jsr eprint
         lda #1
         jmp SYS_EXIT
 
 ; ---------------------------------------------------------------------
+.ifndef UCI
 ; rdat: X = offset; read what waits on the line, at most BUFSZ - X bytes,
 ; into ibuf + X. C clear: A = the count (0: nothing more, ever); C set:
 ; A = the error (EAGAIN: nothing now)
@@ -359,6 +461,8 @@ rdat:   txa
         lda r1
 @r:     rts
 
+.endif
+
 ; nl: a newline -> stdout
 nl:     setr0 s_nl
         lda #1
@@ -376,6 +480,7 @@ wout:   sta r1
         lda #1
         jmp SYS_WRITE
 
+.ifndef UCI
 ; drain: read and drop all that waits on the line
 drain:  setr0 ibuf
         lda #BUFSZ
@@ -388,6 +493,8 @@ drain:  setr0 ibuf
         lda r1
         bne drain
 @r:     rts
+
+.endif
 
 ; tick: one step of the timeout. C set when it has run out
 tick:   lda tmolo
@@ -441,9 +548,14 @@ putp:   sta r0
         stx r1
         lda #0
         sta r1+1
+.ifdef UCI
+        jmp uci_write
+.else
         lda fd
         jmp SYS_WRITE
+.endif
 
+.ifndef UCI
 ; hangup: +++ between two guard times, then ATH CR
 hangup: jsr guard
         lda #<s_esc
@@ -458,6 +570,8 @@ hangup: jsr guard
 guard:  lda #GUARD
         ldx #0
         jmp SYS_SLEEP
+
+.endif
 
 ; ---------------------------------------------------------------------
 .segment "RODATA"
@@ -475,12 +589,21 @@ s_end_n = * - s_end
 s_dial: .byte "ATDT", $22
 s_80:   .byte ":80", $22, 13
 s_443:  .byte ":443", $22, 13
+s_80n:  .byte ":80", 13
 s_http: .byte "http"
 s_css:  .byte "://"
 s_esc:  .byte "+++"
 s_ath:  .byte "ATH", 13
 s_usage: .byte "usage: fetch [http[s]://]<address>[/page]", 10, 0
 s_nomodem: .byte "fetch: no modem on /dev/ttyS0", 10, 0
+.ifdef UCI
+s_notls: .byte "fetch: no https over UCI", 10, 0
+s_ucioff: .byte "fetch: UCI disabled: turn on the Ultimate's command interface", 10, 0
+s_pre:  .byte "fetch: ", 0
+s_nlz:  .byte 10, 0
+.else
+s_notls: .byte "fetch: https needs a TLS modem", 10, 0
+.endif
 s_line: .byte "fetch: the line failed", 10, 0
 s_nocon: .byte "fetch: connection failed", 10, 0
 s_notime: .byte "fetch: timed out", 10, 0
@@ -490,6 +613,7 @@ ibuf:   .res BUFSZ
 cmd:    .res MAXLEN+11
 fd:     .res 1
 alen:   .res 1          ; length of the address
+six:    .res 1          ; not 0: a WiFi SIXFOUR or an Ultimate
 secure: .res 1          ; 1 = https
 plen:   .res 1          ; length of the page, with its /
 n:      .res 1          ; bytes read while dialing
@@ -499,4 +623,7 @@ bol:    .res 1          ; at the start of a line
 inl:    .res 1          ; inside the CONNECT line
 tmolo:  .res 1
 tmohi:  .res 1
+.ifdef UCI
+ubuf:   .res UBUF
+.endif
 tmp:    .res 1

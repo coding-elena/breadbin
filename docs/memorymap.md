@@ -26,10 +26,10 @@ The kernel runs with `$01 = $36` (BASIC ROM out, KERNAL ROM and I/O in). Code un
 | `$07FF`–`$0850` | | boot | load address and BASIC `SYS` stub of `breadbin.prg` |
 | `$0800`–`$84FF` | 125 pages | user pool | programs, in 256-byte pages (`mem.s`, from page `$08`) |
 | ↳ `$47E0`–`$4F5A` | 1.9 KB | boot only | **INIT** (`kmain`, `tty_boot`, `tty_init`, ...); runs where loaded, the pool gets the pages back after boot |
-| `$8500`–`$BF5A` | 14.6 KB | kernel | **CODE** (`nmi_handler` `$B692`, `sched` `$B7CD`, `irq` `$B907`); includes RAM under the BASIC ROM |
+| `$8500`–`$BF5A` | 14.6 KB | kernel | **CODE** (`nmi_handler` `$B69A`, `sched` `$B7D5`, `irq` `$B90F`); includes RAM under the BASIC ROM |
 | `$BF5B`–`$C273` | 793 B | kernel | **RODATA** |
-| `$C274`–`$CEC0` | 3.1 KB | kernel | **BSS** (see below) |
-| `$CEC1`–`$CEFF` | 63 B | | free |
+| `$C27C`–`$CEC8` | 3.1 KB | kernel | **BSS** (see below) |
+| `$CEC9`–`$CEFF` | 55 B | | free |
 | `$CF00`–`$CFA7` | 168 B | kernel | **JUMPTAB**: the system call jump table, at a fixed address |
 | `$CFA8`–`$CFFB` | 84 B | ttyS0 | **JTCODE**: `tcall`, `tty_hold`, `tty_write`, `tty_read` |
 | `$CFFC`–`$CFFF` | 4 B | | free |
@@ -38,14 +38,14 @@ The kernel runs with `$01 = $36` (BASIC ROM out, KERNAL ROM and I/O in). Code un
 | ↳ `$DF00` | | cartridge | REU registers; GeoRAM block register `$DFFF` |
 | `$E000`–`$FFFF` | 8 KB | KERNAL ROM | ROM switched in; the RAM underneath holds kernel data (see below) |
 
-### Kernel BSS (`$C274`–`$CEC0`)
+### Kernel BSS (`$C27C`–`$CEC8`)
 
 | Address | Contents |
 |---|---|
 | `$C274`–`$C873` | `bufs`: block cache, 6 × 256 bytes |
-| `$C874`– | buffer state, inodes, open-file table (`f_type` `$CA71`) |
+| `$C874`– | buffer state, inodes, open-file table (`f_type` `$CA79`) |
 | `$CCF8` | `pg_used`: user pool page map |
-| `$CD7A`– | process tables (`p_state` `$CD7A`, `p_fd` `$CE52`) |
+| `$CD7A`– | process tables (`p_state` `$CD82`, `p_fd` `$CE5A`) |
 
 ## RAM under the KERNAL ROM (`$E000`–`$FFFF`)
 
@@ -58,10 +58,10 @@ Reachable only with `$01 = $35` and interrupts off.
 | `$EB40`–`$EBC3` | 132 B | `P_NAME`: process names (12 × 11 B) |
 | `$EBC4`–`$EBFF` | 60 B | free |
 | `$EC00`–`$EE20` | 545 B | **HICODE**: swap code (`swap.s`) |
-| `$EE21`–`$F33A` | 1306 B | **HICODE**: ttyS0 driver, line discipline, ANSI translation |
-| `$F33B`–`$F3CF` | 149 B | **HIBSS**: swap state |
-| `$F3D0`–`$F4B3` | 228 B | **TTYBSS**: serial send ring, line buffer, line state |
-| `$F4B4`–`$FDFF` | ~2.3 KB | free (end of the HI region in `kernel.cfg`) |
+| `$EE21`–`$F3B7` | 1431 B | **HICODE**: ttyS0 driver, line discipline, ANSI translation |
+| `$F3B8`–`$F44C` | 149 B | **HIBSS**: swap state |
+| `$F44D`–`$F532` | 230 B | **TTYBSS**: serial send ring, line buffer, line state |
+| `$F533`–`$FDFF` | ~2.3 KB | free (end of the HI region in `kernel.cfg`) |
 | `$FE00`–`$FEFF` | 256 B | **RXRING**: serial receive ring (`rx_buf`), page-aligned |
 | `$FF00`–`$FFF9` | | not used |
 | `$FFFA`–`$FFFF` | | NMI (`$FFFA`) and IRQ (`$FFFE`) vectors for when the ROM is out (set in `main.s`) |
@@ -72,14 +72,22 @@ Reachable only with `$01 = $35` and interrupts off.
 |---|---|---|---|
 | LOWDATA | `$02A7`–`$02FA` | 84 / 89 B | `tty_on` `$02A7`, `tty_st` `$02A8`, `hold_cnt` `$02A9`, `fg_tty` `$02AA`, `t_busy` `$02AB`, `t_again` `$02AC`, `tty_of` `$02AD`, `tty_irqhook` `$02DA`, `tty_athook` `$02E7`, `tty_rdhook` `$02F1` |
 | LOWCODE | `$0334`–`$03FE` | 203 / 204 B | `tty_nmihook` `$0334`, `tty_sigchk` `$0378`, `tty_chrhook` `$038C`, `tty_wrhook` `$03BB`, `tty_cmhook` `$03C5` |
-| INIT | `$4E36`–`$4F5A` | 293 B | `tty_boot` `$4E36`, `tty_init` `$4E4D`, `modem_probe` `$4EAA` |
+| INIT | `$4E3E`–`$4FAC` | 367 B | `tty_boot` `$4E3E`, `tty_init` `$4E55`, `modem_probe` `$4ECB` |
 | JTCODE | `$CFA8`–`$CFFB` | 84 / 88 B | `tcall` `$CFA8`, `tty_hold` `$CFBF`, `tty_write` `$CFD1`, `tty_read` `$CFD4` |
-| HICODE | `$EE21`–`$F33A` | 1306 B | `tty_nmi` `$EE21`, `tty_tick` `$EEEC`, `t_cmd` `$EF52`, `hangup` `$EF68`, `tty_mode` `$EFB4`, `raw_alive` `$EFEA`, `tty_rw` `$F00B`, `tty_rd` `$F031`, `rx_get` `$F140`, `in_map` `$F174`, `tty_wr` `$F1DC`, `tx_room` `$F228`, `out_byte` `$F234`, `put_dec1` `$F2DA`, `put_str` `$F2F7`, `tx_put` `$F303`, `strs` `$F317`–`$F332`, `esc_in`/`esc_out` `$F333`–`$F33A` |
-| TTYBSS | `$F3D0`–`$F4B3` | 228 B | `tx_buf` `$F3D0` (128), `lbuf` `$F450` (80), `rx_head`/`rx_tail`/`tx_head`/`tx_tail` `$F4A0`–`$F4A3`, `lb_len`/`lb_rpos`/`lb_ready` `$F4A4`–`$F4A6`, `t_raw` `$F4A7` (2 = binary), `t_rawpid` `$F4A8`, `i_esc` `$F4A9`, `i_cr` `$F4AA`, `o_esc` `$F4AB`, `o_row` `$F4AC`, `t_dcd` `$F4AD`, `tf_wake`/`tf_int`/`tf_stp`/`tf_hup` `$F4AE`–`$F4B1`, `t_px` `$F4B2`, `t_thr` `$F4B3` (1 = RTS off) |
+| HICODE | `$EE21`–`$F3B7` | 1431 B | `tty_nmi` `$EE21`, `tty_tick` `$EF1A`, `t_cmd` `$EF6B`, `hangup` `$EF81`, `tty_mode` `$EFD3`, `raw_alive` `$F06D`, `tty_rw` `$F08E`, `tty_rd` `$F0B1`, `rx_get` `$F1C0`, `in_map` `$F1F1`, `tty_wr` `$F259`, `tx_room` `$F2A5`, `out_byte` `$F2B1`, `put_dec1` `$F357`, `put_str` `$F374`, `tx_put` `$F380`, `strs` from `$F394`, `esc_in`/`esc_out` `$F3B0`–`$F3B4` |
+| TTYBSS | `$F44D`–`$F532` | 230 B | `tx_buf` `$F44D` (128), `lbuf` `$F4CD` (80), `rx_head`/`rx_tail`/`tx_head`/`tx_tail` `$F51D`–`$F520`, `lb_len`/`lb_rpos`/`lb_ready` `$F521`–`$F523`, `t_raw` `$F524` (2 = binary), `t_rawpid` `$F525`, `i_esc` `$F526`, `i_cr` `$F527`, `o_esc` `$F528`, `o_row` `$F529`, `t_dcd` `$F52A`, `tf_wake`/`tf_int`/`tf_stp`/`tf_hup` `$F52C`–`$F52F`, `t_px` `$F530`, `t_thr` `$F531` (1 = RTS off) |
 | RXRING | `$FE00`–`$FEFF` | 256 B | `rx_buf` `$FE00` (256) |
 | I/O | `$DE00`–`$DE03` | | ACIA data, status, command, control |
 
 In kernel RAM the driver has only its 3-byte `jsr` hooks: `main.s` (`nmi_handler`), `proc.s` (IRQ, `sigint_fg` loop), `file.s` (open, `isatty`, read, write), `con.s` (`sys_conmode`), and `tty_hold` calls in `iec.s` and `blk.s`.
+
+### The UP9600 build (`make up9600`)
+
+The addresses above are the ACIA build's. The differences: `$0200`–`$0262` holds **LOWNMI** (`up_nmi`, the NMI entry, and `up_hold0`), LOWCODE starts with `up_icr`, HICODE ends at `$F6F6`, TTYBSS is `$F78C`–`$F90E` (with `t_call`, the pid of a call's session, at `$F88E` and the 128-byte `up_rev` at `$F88F`), BSS ends at `$CEDB`. Free there: `$F90F`–`$FDFF` under the ROM and `$CEDC`–`$CEFF`. See [design-userport.md](design-userport.md).
+
+### The U64 build (`make u64`)
+
+The ACIA build's, with two more bytes in LOWDATA right after `t_again` (86 / 89 B): `uci_pid` `$02AD`, the process that has the Ultimate's command interface (0: none), and `uci_sock` `$02AE`, its open socket + 1 (0: none). `src/lib/ucinet.s` keeps them (`UCI_PID`, `UCI_SOCK` in `breadbin.inc`), so a program killed with a connection open doesn't keep the interface. The rest of LOWDATA moves up by 2 (`tty_of` `$02AF`, `tty_irqhook` `$02DC`, `tty_athook` `$02E9`, `tty_rdhook` `$02F3`). `uci_probe` is in INIT.
 
 ## Outside the 64 KB
 
@@ -91,6 +99,6 @@ In kernel RAM the driver has only its 3-byte `jsr` hooks: `main.s` (`nmi_handler
 
 ## Room left
 
-- Under the ROM: `$F4B4`–`$FDFF` (~2.3 KB) and `$EBC4`–`$EBFF` (60 B).
-- Kernel RAM: 63 bytes at `$CEC1`–`$CEFF` and 4 at `$CFFC`–`$CFFF`.
+- Under the ROM: `$F533`–`$FDFF` (~2.3 KB) and `$EBC4`–`$EBFF` (60 B).
+- Kernel RAM: 55 bytes at `$CEC9`–`$CEFF` and 4 at `$CFFC`–`$CFFF`.
 - LOWDATA: 5 B (`$02FB`–`$02FF`); LOWCODE: 1 B (`$03FF`).

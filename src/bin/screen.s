@@ -1,15 +1,27 @@
-; screen: an ANSI or PETSCII terminal on the serial line
+; screen: an ANSI terminal on the serial line; telnet: a BBS and telnet
+; client (telnet.s: this file with TELNET defined, see the end)
 ;
-;   screen /dev/ttyS0      connect the console to the device, as an ANSI
-;                          (VT100) terminal
-;   screen -p /dev/ttyS0   the same as a PETSCII terminal (C64 BBSes): it
-;                          starts in PETSCII mode and the keys go out as a
-;                          C64 sends them; any further arguments are ignored
+; The U64 disk's telnet (TELNET and UCI defined) has no modem: the
+; Ultimate opens the TCP connection itself (ucinet.s), CTRL-A k closes it,
+; and the session ends when the far end closes it.
 ;
-; Keys: CTRL-A k quits, CTRL-A h hangs up the modem (and stays connected),
-; CTRL-A c clears the screen and puts the default colour back with reverse
-; off, CTRL-A CTRL-A sends a CTRL-A. The letters are lowercase only (SHIFT
-; does nothing). CLR/HOME is the prefix too.
+;   screen /dev/ttyS0      connect the console to the device as an ANSI
+;                          (VT100) terminal: a direct serial connection to
+;                          a terminal, another computer, or a modem driven
+;                          by hand with AT commands
+;
+; screen sends what is typed and shows what comes: it doesn't dial and has
+; no PETSCII mode (those are telnet's, for ANSI and PETSCII BBSes and
+; telnet hosts), but on a modem line it follows a call dialed by hand and
+; can hang it up (see "Hanging up" and "The carrier", in telnet's part).
+;
+; Keys: CTRL-A k quits, hanging up first only if a call is up (the carrier
+; came on, or the modem said CONNECT); CTRL-A h hangs up the modem always
+; (a modem line only) and stays; CTRL-A c clears the screen and puts the
+; default colour back with reverse off and lowercase, CTRL-A CTRL-A sends a
+; CTRL-A. The letters are lowercase only (SHIFT does nothing). CLR/HOME is
+; the prefix too. In telnet CTRL-A h is as k, and CTRL-A p changes between
+; PETSCII and ANSI.
 ;
 ; One process does both ends. A console read waits for a key, so the keys
 ; are not read through the kernel: screen looks at the KERNAL keyboard
@@ -39,35 +51,8 @@
 ;   RUN/STOP         (no code)       the kernel's SIGINT: ends screen at
 ;                                    once, without tidying up (use CTRL-A k)
 ;
-; With -p the keys go out as GETIN gives them, as a C64 sends them (only
-; CTRL-A and CLR/HOME are kept back as the prefix). The key mode is fixed
-; for the session: if the line switches the display to ANSI (ESC [,
-; Ctrl-A p), the keys stay PETSCII.
-;
-; The display has two modes (variable "mode"):
-;   0 PETSCII  every byte goes to the KERNAL's CHROUT, so it is drawn as a
-;              C64 draws it: colours, reverse, cursor codes, clear, INST
-;              and DEL, line links. Quote and insert mode are switched off
-;              after every byte, as C64 terminal programs (CCGMS) do: a
-;              control code always acts, even after a " or an INST.
-;              $93 (clear) is done here, not by CHROUT (see pclear).
-;              Case changes are allowed:
-;              $0E/$8E from the line and SHIFT+C= on the keyboard (the
-;              charset is unlocked; $08/$09, lock and unlock, are
-;              ignored, so the line can't lock it). ESC is held back:
-;              ESC [ switches to ANSI (any other ESC is dropped, as CHROUT
-;              does)
-;   1 ANSI     an ANSI (VT100) terminal drawn straight into screen RAM
-;              ($0400) and colour RAM ($D800), 40 x 25; CHROUT is not
-;              called (see afeed)
-; Ctrl-A p ($01, then 'p' or 'P') from the line toggles between them in
-; either direction; Ctrl-A followed by anything else is handled as usual,
-; and so is that byte. A switch resets the attributes. Entering ANSI
-; keeps the screen and the cursor position, takes the colour in use as its
-; default one and selects (and locks) the lowercase charset. Entering
-; PETSCII from ANSI clears the screen ($93, in ANSI's default colour):
-; what ANSI drew is for an ANSI screen, and the KERNAL starts clean, with
-; no line links and the cursor at home.
+; The display: an ANSI (VT100) terminal drawn straight into screen RAM
+; ($0400) and colour RAM ($D800), 40 x 25; CHROUT is not called (see afeed).
 ;
 ; ANSI mode understands:
 ;   BEL BS TAB LF VT FF CR, CAN/SUB (cancel a sequence), DEL = BS
@@ -95,38 +80,108 @@
 ; have changed any of them. Raw and binary modes belong to the process
 ; that set them, so they end with it even after RUN/STOP.
 ;
-; Hanging up (CTRL-A h, and CTRL-A k before it leaves) on a modem line:
+; Note: init's login on /dev/ttyS0 reads the same receive ring (not on a
+; modem line: there init starts no login); while screen has the line in
+; binary mode, the login waits.
+;
+; telnet (src/bin/telnet.s, this file with TELNET defined):
+;
+;   telnet [-p] host [port]   dial host:port (23 if none) and be its
+;                             terminal: ANSI, or PETSCII with -p
+;   telnet [-p] @id           dial entry id of /etc/phonebook
+;
+; /etc/phonebook has one entry a line, id=host[:port], as wifitcpser's
+; phonebook: 1=bbs.example.org:6400. Other lines are skipped. (Not #id:
+; the shell takes # for a comment.)
+;
+; It needs a modem line. It dials as fetch and lmb do: ATDT"host:port" CR,
+; with no quotes on a WiFi SIXFOUR or an Ultimate's modem (tty_on bits 4,
+; 3), and waits up to DIALTMO for the modem's word: a line starting with C
+; (CONNECT) is the call, N, B or E (NO CARRIER, NO ANSWER, BUSY, ERROR) a
+; failure, shown as the reason. From then on it is screen's terminal, with
+; PETSCII as well (below), and these differences: CTRL-A k and CTRL-A h close the call (and quit); the call
+; ending (the carrier, or NO CARRIER at the start of a line) prints
+; "Connection closed by foreign host." and quits.
+;
+; PETSCII (telnet -p, CTRL-A p):
+;
+; With -p (or after CTRL-A p) the keys go out as GETIN gives them, as a C64 sends them (only
+; CTRL-A and CLR/HOME are kept back as the prefix). Only CTRL-A p typed here
+; changes the key mode: if the line switches the display to ANSI (ESC [, Ctrl-A p), the keys
+; stay PETSCII.
+;
+; The display has two modes (variable "mode"):
+;   0 PETSCII  every byte goes to the KERNAL's CHROUT, so it is drawn as a
+;              C64 draws it: colours, reverse, cursor codes, clear, INST
+;              and DEL, line links. Quote and insert mode are switched off
+;              after every byte, as C64 terminal programs (CCGMS) do: a
+;              control code always acts, even after a " or an INST.
+;              $93 (clear) is done here, not by CHROUT (see pclear).
+;              Case changes are allowed:
+;              $0E/$8E from the line and SHIFT+C= on the keyboard (the
+;              charset is unlocked; $08/$09, lock and unlock, are
+;              ignored, so the line can't lock it). ESC is held back:
+;              ESC [ switches to ANSI (any other ESC is dropped, as CHROUT
+;              does)
+;   1 ANSI     an ANSI (VT100) terminal drawn straight into screen RAM
+;              ($0400) and colour RAM ($D800), 40 x 25; CHROUT is not
+;              called (see afeed)
+; Ctrl-A p ($01, then 'p' or 'P') from the line toggles between them in
+; either direction; Ctrl-A followed by anything else is handled as usual,
+; and so is that byte. A switch resets the attributes. Entering ANSI
+; keeps the screen and the cursor position, takes the colour in use as its
+; default one and selects (and locks) the lowercase charset. Entering
+; PETSCII from ANSI clears the screen ($93, in ANSI's default colour):
+; what ANSI drew is for an ANSI screen, and the KERNAL starts clean, with
+; no line links and the cursor at home.
+;
+; Hanging up (screen and telnet; CTRL-A h, and CTRL-A k before it leaves) on a modem line:
 ; the Hayes escape, GUARD jiffies of silence, +++, GUARD jiffies of
 ; silence (the guard time: S12 = 50, 1 s, on tcpser and most modems), then
 ; ATH CR. Without a call the modem is in command mode already: it ignores
-; the +++ and answers ATH with OK. So when screen knows the call is over
+; the +++ and answers ATH with OK. So when telnet knows the call is over
 ; (the carrier went), it skips all that, and its 2.4 s of guard times.
 ;
-; The carrier: screen doesn't dial (the user types ATDT), so it watches
-; the ACIA status the kernel's NMI keeps (TTY_ST, bit 5 DCD, bit 6 DSR,
+; The carrier: telnet watches the ACIA status the kernel's NMI keeps (TTY_ST, bit 5 DCD, bit 6 DSR,
 ; 1 = off) from the start. The first bit that comes on after the start is
 ; the carrier of the call (cmask): DSR if DSR alone came on, else DCD. A
 ; 6551 shows the carrier on DCD; VICE's C64/C128 ACIA with IP232 keeps DCD
 ; on and shows the call on DSR. When that bit goes off the call is over,
 ; and the status then is the new "no call" one for the next call. With no
-; bit ever changing (VICE without IP232, a modem with AT&C0), screen can't
-; tell, and hangs up with +++ATH as before. The chip itself ($DE01) is
+; bit ever changing (VICE without IP232, a modem with AT&C0), telnet can't
+; tell, and hangs up with +++ATH anyway. The chip itself ($DE01) is
 ; never read: that would clear its interrupt under the kernel's NMI.
 ;
 ; DTR is not dropped for it: VICE's TCP
 ; line (without IP232) doesn't pass DTR on, and many modems ignore DTR
 ; anyway (AT&D0). Meanwhile what the line sends waits in the receive ring
-; and keys in the keyboard buffer. CTRL-A h on a line that is not a modem
-; line does nothing.
+; and keys in the keyboard buffer.
 ;
-; Note: init's login on /dev/ttyS0 reads the same receive ring (not on a
-; modem line: there init starts no login); while screen has the line in
-; binary mode, the login waits.
+; Telnet (RFC 854) is what the far end may mix into the data: IAC ($FF)
+; and a command. The modem may handle it (Zimodem, wifitcpser on port 23)
+; or pass it on (a WiFi SIXFOUR, an Ultimate's modem); the line is in
+; binary mode, so the kernel doesn't (see tnet). telnet:
+;   accepts WILL ECHO and WILL SGA (the far end echoes, a key goes at once),
+;   answers DO TTYPE with WILL, and SB TTYPE SEND with "ANSI" or "PETSCII"
+;     (the display mode),
+;   answers DO NAWS with WILL and the size, 40 x 25,
+;   refuses every other WILL (DONT) and DO (WONT), ignores WONT and DONT,
+;   takes IAC IAC as a data byte $FF, and sends a $FF key as IAC IAC.
+; Once the far end has sent an IAC, RETURN goes as CR NUL (a telnet
+; server's end of line); before that as CR, for a BBS that is no telnet
+; server. Nothing is echoed here: the far end does it.
 ;
 ; vibed by Lenu
 
 .include "../../include/breadbin.inc"
 .import print, eprint, argn, perr
+.macpack longbranch     ; jeq, jne
+.ifdef UCI              ; the U64 disk's telnet: TCP through the Ultimate
+.ifndef TELNET
+.error "UCI is telnet's (screen is a serial terminal)"
+.endif
+.import uci_open, uci_read, uci_write, uci_close, uci_err
+.endif
 
 ; tty_on lives in the kernel's LOWDATA ($02A7, first variable of tty.s):
 ; bit 6 set = a Hayes modem answered AT at boot (a modem line)
@@ -153,6 +208,13 @@ VIC_D018 = $D018        ; bit 1: lowercase charset
 VIC_BORDER = $D020
 VIC_BG  = $D021
 BUFSZ   = 64
+.ifdef TELNET
+PLAIN   = $18           ; tty_on: a WiFi SIXFOUR or an Ultimate's modem
+DIALTMO = 3600          ; jiffies to wait for the modem's word (60 s)
+IAC     = $ff
+MAXHOST = 60
+PBMAX   = 1024          ; the most of /etc/phonebook read
+.endif
 
 .macro setr0 lbl
         lda #<lbl
@@ -179,19 +241,20 @@ start:
 @no:    lda #<s_notty
         ldx #>s_notty
         jmp fail
-@tty:   lda argc
-        cmp #2              ; first argument: -p or the device
+.ifdef TELNET
+@tty:   lda #1              ; argv: [-p] host [port]
+        sta argi
+        lda argc
+        cmp #2
         bcc @use
         lda #1
         jsr argn
-        sta devp
-        stx devp+1
         sta src
         stx src+1
-        ldy #0              ; "-p": PETSCII
+        ldy #0
         lda (src),y
         cmp #'-'
-        bne @arg
+        bne @hst
         iny
         lda (src),y
         cmp #'p'
@@ -199,20 +262,81 @@ start:
         iny
         lda (src),y
         bne @use
-        lda argc            ; then the device
-        cmp #3
-        bcc @use
         lda #1
         sta pmode
-        lda #2
+        inc argi
+@hst:   lda argi            ; the host is there, and at most a port after it
+        cmp argc
+        bcs @use
+        adc #2
+        cmp argc
+        bcc @use
+        lda argi
         jsr argn
-        sta devp
-        stx devp+1
+        sta hostp
+        stx hostp+1
+        lda #0
+        sta portp+1
+        inc argi
+        lda argi
+        cmp argc
+        bcs @nop
+        jsr argn
+        sta portp
+        stx portp+1
+@nop:
+.ifdef UCI
+        lda TTY_ON          ; the Ultimate's command interface, found at boot
+        and #TTY_UCI
+        bne @mk
+        lda #<s_ucioff
+        ldx #>s_ucioff
+        jmp fail
+@mk:    jsr phone           ; @id: the host from the phonebook
+        jsr mkuci
+        bcs @use
         jmp @arg
+.else
+        bit TTY_ON          ; a modem line only (bit 6 -> V)
+        bvs @mk
+        lda #<s_nomodem
+        ldx #>s_nomodem
+        jmp fail
+@mk:    jsr phone           ; @id: the host from the phonebook
+        jsr mkdial
+        bcs @use
+        lda #<s_dev
+        sta devp
+        lda #>s_dev
+        sta devp+1
+        jmp @arg
+.endif
 @use:   lda #<s_usage
         ldx #>s_usage
         jmp fail
-@arg:   lda KV_CLR          ; put back when leaving
+.else
+@tty:   lda argc
+        cmp #2              ; the device
+        bcc @use
+        lda #1
+        jsr argn
+        sta devp
+        stx devp+1
+        sta src
+        stx src+1
+        ldy #0              ; not an option (PETSCII is telnet's)
+        lda (src),y
+        cmp #'-'
+        bne @arg
+@use:   lda #<s_usage
+        ldx #>s_usage
+        jmp fail
+.endif
+@arg:   lda #<s_bye
+        sta byemsg
+        lda #>s_bye
+        sta byemsg+1
+        lda KV_CLR          ; put back when leaving
         sta savcol
         lda VIC_BORDER
         sta savbd
@@ -220,15 +344,51 @@ start:
         sta savbg
         lda KV_LOCK
         sta savlock
+.ifdef TELNET
+        lda #<s_try         ; Trying host...
+        ldx #>s_try
+.else
         lda #<s_welcome     ; the welcome text
         ldx #>s_welcome
+.endif
         jsr print
+.ifdef TELNET
+        lda hostp
+        ldx hostp+1
+.else
         lda devp
         ldx devp+1
+.endif
         jsr print
         lda #<s_dots
         ldx #>s_dots
         jsr print
+.ifdef UCI
+        lda #2              ; raw console keys, no console cursor
+        jsr SYS_CONMODE
+        lda #0
+        sta n
+        sta p0
+        setr0 cmd           ; the host, uport the port (mkuci)
+        lda uport
+        ldx uport+1
+        jsr uci_open
+        bcc @up
+        pha                 ; "telnet: Unable to connect: <why>"
+        lda #<s_unable
+        ldx #>s_unable
+        jsr eprint
+        pla
+        jsr uci_err
+        jsr eprint
+        lda #<s_nl
+        ldx #>s_nl
+        jsr eprint
+        lda #0              ; the console as it was
+        jsr SYS_CONMODE
+        lda #1
+        jmp SYS_EXIT
+.else
         lda devp
         sta r0
         lda devp+1
@@ -249,22 +409,71 @@ start:
         lda #0
         sta incall
         sta known
+        sta wi
+        sta online
+        bit TTY_ON          ; not a modem: there is always somebody there
+        bvs @mod
+        inc online
+@mod:
         lda #$82           ; the line in binary mode: every byte as it is
         ldx fd
         jsr SYS_CONMODE
         bcs @err            ; EBUSY: another program has it
         lda #2              ; raw console keys, no console cursor
         jsr SYS_CONMODE
+.ifdef TELNET
+        jsr dial
+        bcc @up
+        pha                 ; "telnet: Unable to connect: <the modem's
+        txa                 ; word>"
+        pha
+        lda #<s_unable
+        ldx #>s_unable
+        jsr eprint
+        pla
+        tax
+        pla
+        jsr eprint
+        lda #<s_nl
+        ldx #>s_nl
+        jsr eprint
+        lda #$80            ; the line and the console as they were
+        ldx fd
+        jsr SYS_CONMODE
+        lda fd
+        jsr SYS_CLOSE
+        lda #0
+        jsr SYS_CONMODE
+        lda #1
+        jmp SYS_EXIT
+.endif
+.endif
+.ifdef TELNET
+@up:    lda #1              ; in the call
+        sta online
+        lda #<s_conn        ; Connected to host.
+        ldx #>s_conn
+        jsr print
+        lda hostp
+        ldx hostp+1
+        jsr print
+        lda #<s_dotnl
+        ldx #>s_dotnl
+        jsr print
+.endif
         lda #<s_help        ; the help line and the mode: the terminal is up
         ldx #>s_help
         jsr print
+.ifdef TELNET
         lda pmode
         bne @pet
         lda #<s_ansi
         ldx #>s_ansi
         jsr print
+.endif
         jsr enter_ansi
         jmp @main
+.ifdef TELNET
 @pet:   lda #<s_pet
         ldx #>s_pet
         jsr print
@@ -273,9 +482,33 @@ start:
         and #15             ; takes it from defcol; without this it is 0 =
         sta defcol          ; black, as enter_ansi is not run first)
         jsr enter_pet
+.endif
 
-@main:  jsr cur_draw
+@main:
+.ifdef TELNET
+        ldx p0              ; what came with CONNECT, after it
+        cpx n
+        bcs @m0
+        lda n
+        sta p0
+        jsr cur_hide
+        jsr feedbuf
+@m0:
+.endif
+        jsr cur_draw
+.ifndef UCI
         jsr carrier
+.endif
+.ifdef TELNET
+        lda online          ; the call has ended
+        bne @on
+        lda #<s_closed
+        sta byemsg
+        lda #>s_closed
+        sta byemsg+1
+        jmp quit
+@on:
+.endif
         lda KBNDX          ; a key waiting?
         beq @line
         php
@@ -290,6 +523,22 @@ start:
         sta r1
         lda #0
         sta r1+1
+.ifdef UCI
+        jsr uci_read        ; all that has come, without waiting
+        bcs @gone           ; the far end has closed
+        cmp #0              ; (X = 0: BUFSZ < 256)
+        bne @n
+        lda KBNDX
+        bne @main
+        jsr SYS_YIELD       ; nothing to do: let others run
+        jmp @main
+@gone:  lda #<s_closed
+        sta byemsg
+        lda #>s_closed
+        sta byemsg+1
+        jmp quit
+@n:     sta r1
+.else
         lda fd              ; all the line has, without waiting
         jsr SYS_READ
         bcc @got
@@ -299,25 +548,54 @@ start:
         bne @main
         jsr SYS_YIELD       ; nothing to do: let others run
         jmp @main
+.endif
 @got:   lda r1
         beq quit
         sta n
+.ifdef TELNET
+        sta p0              ; (nothing left over)
+.endif
         jsr cur_hide
         ldx #0
+        jsr feedbuf
+        jmp @main
+
+; feedbuf: ibuf from X to n -> the screen
+feedbuf:
 @feed:  stx ip
         lda ibuf,x
-        jsr feed
+.ifdef TELNET
+        jsr tnet            ; telnet's commands are not data
+        bcs @nx
+.endif
+.ifndef UCI
+        jsr watch
+.endif
         ldx ip
+        lda ibuf,x
+.ifdef TELNET
+        cmp #IAC            ; (a data $FF from IAC IAC: watch saw it)
+        bne @fd
+        ldy tn_st
+        bne @nx
+.endif
+@fd:    jsr feed
+@nx:    ldx ip
         inx
         cpx n
         bne @feed
-        jmp @main
+        rts
 
-; quit: hang up a modem line, the line and the console back to cooked,
-; the console's colours and charset back, a clear screen
+; quit: hang up a call that is up, the line and the console back to
+; cooked, the console's colours and charset back, a clear screen
 quit:   jsr cur_hide
+.ifdef UCI
+        jsr uci_close       ; (the far end may have closed it already)
+.else
         bit TTY_ON          ; a modem line: hang up first (bit 6 -> V)
         bvc @stop
+        lda online          ; only a call that is up (no call, or it is over)
+        beq @stop
         jsr hangif
         jsr drain           ; the modem's answer (ATH echo, OK) must not
 @stop:  lda #$80            ; be left in the ring for the next reader
@@ -325,6 +603,7 @@ quit:   jsr cur_hide
         jsr SYS_CONMODE
         lda fd
         jsr SYS_CLOSE
+.endif
         lda #0
         jsr SYS_CONMODE
         lda savcol
@@ -342,12 +621,13 @@ quit:   jsr cur_hide
         lda VIC_D018        ; the console's lowercase charset again
         ora #2
         sta VIC_D018
-        lda #<s_bye         ; clears the screen: the console's own idea of
-        ldx #>s_bye         ; it is out of date
+        lda byemsg          ; clears the screen: the console's own idea of
+        ldx byemsg+1        ; it is out of date
         jsr print
         lda #0
         jmp SYS_EXIT
 
+.ifndef UCI
 ; drain: read and drop all that waits on the line (it is O_NONBLOCK: the
 ; first EAGAIN or an empty read ends it)
 drain:  setr0 ibuf
@@ -362,8 +642,16 @@ drain:  setr0 ibuf
         bne drain
 @r:     rts
 
+.endif
+
 ; dokey: A = a key (PETSCII, from GETIN)
-dokey:  ldx prefix
+dokey:  cmp #$03            ; RUN/STOP: the kernel sends SIGINT when it sees
+        bne @k              ; it in the buffer, but GETIN here may take it
+        jsr SYS_GETPID      ; first; then send it ourselves, as the kernel
+        ldx #SIGINT         ; would (it ends us at once, without tidying)
+        jsr SYS_KILL
+        jmp SYS_YIELD
+@k:     ldx prefix
         bne @pfx
         cmp #$01            ; CTRL-A or CLR/HOME: the prefix
         beq @set
@@ -382,18 +670,36 @@ dokey:  ldx prefix
         cmp #'K'            ; k: quit
         bne @h
         jmp quit
-@h:     cmp #'H'            ; h: hang up, stay in screen
+@h:     cmp #'H'            ; h: hang up
         bne @cl
+.ifdef TELNET
+        jmp quit            ; (telnet: the call is all there is, as k)
+.else
         bit TTY_ON          ; a modem line only (bit 6 -> V): on any other
         bvc @r              ; line there is nothing to hang up
-        jmp hangif
-@cl:    cmp #'C'            ; c: clear the screen
-        bne @r
+        lda #0              ; always: the call may be up unseen
+        sta online
+        jmp hangup
+.endif
+@cl:
+        cmp #'C'            ; c: clear the screen
+        bne @pk
         jmp clrkey
+@pk:
+.ifdef TELNET
+        cmp #'P'            ; p: the other mode
+        bne @r
+        jmp toggle
+.else
+        rts
+.endif
 @ca:    lda #$01
         jmp put1
-@tr:    ldx pmode           ; -p: as the C64 sends it
-        bne put1
+@tr:
+.ifdef TELNET
+        ldx pmode           ; PETSCII: as the C64 sends it
+        jne put1
+.endif
         cmp #$0d            ; RETURN: CR
         beq put1
         cmp #$14            ; INST/DEL: BS
@@ -465,12 +771,22 @@ to_ascii:
 ; put1: A = a byte -> the line.  putn: X bytes of out -> the line
 put1:   sta out
         ldx #1
+.ifdef TELNET
+        cmp #IAC            ; telnet: a data $FF is IAC IAC
+        beq @two
+        cmp #13             ; RETURN: CR NUL to a telnet server
+        bne putn
+        ldy tnseen
+        beq putn
+        lda #0
+@two:   sta out+1
+        inx
+.endif
 putn:   stx r1
         lda #0
         sta r1+1
         setr0 out
-        lda fd
-        jmp SYS_WRITE
+        jmp lwrite
 
 ; putp: X bytes at A/Y -> the line
 putp:   sta r0
@@ -478,9 +794,18 @@ putp:   sta r0
         stx r1
         lda #0
         sta r1+1
+        jmp lwrite
+
+; lwrite: r0/r1 as SYS_WRITE -> the line (telnet on the U64 disk: UCI)
+lwrite:
+.ifdef UCI
+        jmp uci_write
+.else
         lda fd
         jmp SYS_WRITE
+.endif
 
+.ifndef UCI
 ; carrier: follow the call on a modem line (see the top). incall: 1 while
 ; the carrier bit (cmask) is on; known: a carrier bit was seen to change,
 ; so incall can be trusted
@@ -501,6 +826,7 @@ carrier: bit TTY_ON         ; a modem line only (bit 6 -> V)
         lda #1
         sta incall
         sta known
+        sta online
 @r:     rts
 @in:    lda TTY_ST          ; in a call: is the carrier still on?
         and cmask
@@ -509,7 +835,47 @@ carrier: bit TTY_ON         ; a modem line only (bit 6 -> V)
         sta cidle
         lda #0
         sta incall
+        sta online
         rts
+
+; watch: A = a byte from the line. online follows the modem's words, at the
+; start of a line: CONNECT (then a space or the end: not CONNECTED TO ...)
+; and NO CARRIER. The carrier says it too where there is one (carrier); the
+; UP9600 line has none. wi: the next letter of words; 0 at the start of a
+; line, $ff: not one of them
+watch:  bit TTY_ON
+        bvc @r
+        ldx wi
+        bmi @no
+        bne @in
+        ldx #w_con - words
+        cmp words,x
+        beq @m
+        ldx #w_nc - words
+@in:    cmp words,x
+        bne @t
+@m:     inx
+        stx wi
+        cpx #w_end - words
+        bne @r
+        ldy #0
+        beq @set
+@t:     cpx #w_sp - words   ; after CONNECT
+        bne @no
+        ldy #1
+        cmp #' '
+        beq @set
+        cmp #13
+        bne @no
+@set:   sty online
+@no:    ldx #0
+        cmp #13
+        beq @s
+        cmp #10
+        beq @s
+        dex
+@s:     stx wi
+@r:     rts
 
 ; hangif: hang up unless the call is known to be over already
 hangif: lda known
@@ -533,6 +899,516 @@ hangup: jsr guard
 guard:  lda #GUARD
         ldx #0
         jmp SYS_SLEEP
+.endif
+
+.ifdef TELNET
+; phone: if the host is @id, hostp = its entry in /etc/phonebook (ehost).
+; A missing file or entry ends telnet with the reason
+phone:  lda hostp
+        sta src
+        lda hostp+1
+        sta src+1
+        ldy #0
+        lda (src),y
+        cmp #'@'
+        beq @pb
+        rts
+@pb:    inc src             ; the id
+        bne @i
+        inc src+1
+@i:     lda (src),y
+        bne @op
+        lda #<s_usage
+        ldx #>s_usage
+        jmp fail
+@op:    setr0 s_pbook
+        lda #O_RDONLY
+        jsr SYS_OPEN
+        bcc @o
+        ldx #<s_pbook       ; "telnet: /etc/phonebook: <the error>"
+        ldy #>s_pbook
+        jsr perr
+        lda #1
+        jmp SYS_EXIT
+@o:     pha
+        setr0 pbk
+        lda #<(PBMAX-1)
+        sta r1
+        lda #>(PBMAX-1)
+        sta r1+1
+        pla
+        pha
+        jsr SYS_READ
+        bcc @rd
+        lda #0              ; (a failed read: nothing)
+        sta r1
+        sta r1+1
+@rd:    pla
+        jsr SYS_CLOSE
+        clc                 ; its end: a 0
+        lda #<pbk
+        adc r1
+        sta dst
+        lda #>pbk
+        adc r1+1
+        sta dst+1
+        ldy #0
+        tya
+        sta (dst),y
+        lda #<pbk
+        sta dst
+        lda #>pbk
+        sta dst+1
+@ln:    ldy #0              ; a line: id=?
+@c:     lda (src),y
+        beq @ide
+        cmp (dst),y
+        bne @sk
+        iny
+        bne @c
+@ide:   lda (dst),y
+        cmp #'='
+        bne @sk
+        iny
+        ldx #0
+@cv:    lda (dst),y         ; the entry, up to a space or the line's end
+        cmp #' '+1
+        bcc @cve
+        sta ehost,x
+        inx
+        iny
+        cpx #MAXHOST
+        bcc @cv
+        bcs @nf
+@cve:   cpx #0
+        beq @nf
+        lda #0
+        sta ehost,x
+        lda #<ehost
+        sta hostp
+        lda #>ehost
+        sta hostp+1
+        rts
+@sk:    ldy #0              ; the next line
+        lda (dst),y
+        beq @nf
+        inc dst
+        bne @s1
+        inc dst+1
+@s1:    cmp #10
+        beq @ln
+        cmp #13
+        beq @ln
+        bne @sk
+@nf:    lda #<s_tn          ; "telnet: @id: not in /etc/phonebook"
+        ldx #>s_tn
+        jsr eprint
+        lda hostp
+        ldx hostp+1
+        jsr eprint
+        lda #<s_notin
+        ldx #>s_notin
+        jmp fail
+
+.ifdef UCI
+; mkuci: cmd = the host (0-terminated), uport = the port: the host's own
+; (host:port), else the port argument, else 23. C set: a host or port that
+; can't be used (too long, a space or a control code, not a number)
+mkuci:  lda hostp
+        sta src
+        lda hostp+1
+        sta src+1
+        ldy #0
+@h:     lda (src),y
+        beq @he
+        cmp #':'
+        beq @he
+        cmp #' '+1
+        jcc @bad            ; a space, a control code
+        sta cmd,y
+        iny
+        cpy #MAXHOST
+        bcc @h
+@bad:   sec
+        rts
+@he:    cpy #0
+        jeq @bad
+        tax                 ; 0, or the host's ':'
+        lda #0
+        sta cmd,y
+        txa
+        beq @arg
+        lda portp+1         ; a port in the host and one as an argument
+        jne @bad
+        iny                 ; the host's: after its ':'
+        tya
+        clc
+        adc src
+        sta src
+        bcc @num
+        inc src+1
+        bne @num
+@arg:   lda portp+1
+        beq @23
+        lda portp
+        sta src
+        lda portp+1
+        sta src+1
+@num:   lda #0
+        sta uport
+        sta uport+1
+        ldy #0
+@d:     lda (src),y
+        beq @de
+        sec
+        sbc #'0'
+        cmp #10
+        jcs @bad
+        sta tmp
+        asl uport           ; uport * 10 + the digit, at most 65535
+        rol uport+1
+        jcs @bad
+        lda uport
+        sta dst
+        lda uport+1
+        sta dst+1
+        asl uport
+        rol uport+1
+        jcs @bad
+        asl uport
+        rol uport+1
+        jcs @bad
+        lda uport
+        adc dst
+        sta uport
+        lda uport+1
+        adc dst+1
+        sta uport+1
+        jcs @bad
+        lda uport
+        adc tmp
+        sta uport
+        bcc @nx
+        inc uport+1
+        jeq @bad
+@nx:    iny
+        cpy #6
+        bcc @d
+        jcs @bad
+@de:    cpy #0
+        jeq @bad
+        clc
+        rts
+@23:    lda #23
+        sta uport
+        lda #0
+        sta uport+1
+        clc
+        rts
+.else
+; mkdial: cmd = ATDT"host:port" CR (no quotes on PLAIN modems), cmdl its
+; length. The port is 23 if none is given and the host has none. C set: a
+; host or port that can't be dialed (too long, a quote, not digits)
+mkdial: ldx #0
+@a:     lda s_atdt,x
+        sta cmd,x
+        inx
+        cpx #4
+        bne @a
+        lda TTY_ON
+        and #PLAIN
+        sta plain
+        bne @h0
+        lda #'"'
+        sta cmd,x
+        inx
+@h0:    lda hostp
+        sta src
+        lda hostp+1
+        sta src+1
+        ldy #0
+        sty tmp             ; the host has a port of its own
+@h:     lda (src),y
+        beq @he
+        cmp #'"'+1
+        bcc @bad            ; a quote, a space, a control code
+        cmp #':'
+        bne @h1
+        inc tmp
+@h1:    sta cmd,x
+        inx
+        iny
+        cpy #MAXHOST
+        bcc @h
+@bad:   sec
+        rts
+@he:    cpy #0
+        beq @bad
+        lda portp+1         ; a port argument?
+        beq @np
+        lda tmp
+        bne @bad            ; and one in the host
+        lda #':'
+        sta cmd,x
+        inx
+        lda portp
+        sta src
+        lda portp+1
+        sta src+1
+        ldy #0
+@p:     lda (src),y
+        beq @pe
+        cmp #'0'
+        bcc @bad
+        cmp #'9'+1
+        bcs @bad
+        sta cmd,x
+        inx
+        iny
+        cpy #6
+        bcc @p
+        bcs @bad
+@pe:    cpy #0
+        beq @bad
+        bne @q
+@np:    lda tmp
+        bne @q
+        ldy #0
+@d:     lda s_23,y
+        sta cmd,x
+        inx
+        iny
+        cpy #3
+        bne @d
+@q:     lda plain
+        bne @cr
+        lda #'"'
+        sta cmd,x
+        inx
+@cr:    lda #13
+        sta cmd,x
+        inx
+        stx cmdl
+        clc
+        rts
+
+; dial: send cmd and wait for the modem's word. C clear: the call is up,
+; ibuf from p0 to n is what came after CONNECT. C set: A/X = the reason
+dial:   jsr drain
+        lda #<cmd
+        ldy #>cmd
+        ldx cmdl
+        jsr putp
+        jsr SYS_TIME
+        clc
+        adc #<DIALTMO
+        sta dl
+        txa
+        adc #>DIALTMO
+        sta dh
+        lda #1
+        sta dbol
+        lda #0
+        sta n
+        sta p0
+@rd:    setr0 ibuf
+        lda #BUFSZ
+        sta r1
+        lda #0
+        sta r1+1
+        lda fd
+        jsr SYS_READ
+        bcc @got
+        cmp #EAGAIN
+        jne @lerr
+        jsr SYS_TIME        ; now - the deadline: past it?
+        sec
+        sbc dl
+        txa
+        sbc dh
+        jpl @tmo
+        jsr SYS_YIELD
+        jmp @rd
+@got:   lda r1
+        jeq @lerr           ; an empty read: the line is gone
+        sta n
+        ldy #0
+@p:     lda ibuf,y
+        cmp #13
+        beq @eol
+        cmp #10
+        beq @eol
+        ldx dbol             ; the first letter of a line: what it is
+        beq @in
+        ldx #0
+        stx dbol
+        stx llen
+        stx dkind
+        cmp #'C'
+        beq @k
+        cmp #'N'
+        beq @f
+        cmp #'B'
+        beq @f
+        cmp #'E'
+        bne @in
+@f:     ldx #'F'
+        .byte $2c           ; (skip the next 2 bytes)
+@k:     ldx #'C'
+        stx dkind
+@in:    ldx llen            ; the line, for the reason
+        cpx #39
+        bcs @nx
+        sta lbf,x
+        inc llen
+@nx:    iny
+        cpy n
+        bne @p
+        jmp @rd
+@eol:   ldx dbol
+        bne @nx             ; (CR LF: the line ended already)
+        ldx #1
+        stx dbol
+        ldx dkind
+        cpx #'C'
+        beq @con
+        cpx #'F'
+        bne @nx
+        ldx llen
+        lda #0
+        sta lbf,x
+        lda #<lbf
+        ldx #>lbf
+        sec
+        rts
+@con:   iny
+        sty p0
+        clc
+        rts
+@tmo:   lda #13             ; a key stops a modem dialing
+        jsr put1
+        lda #<s_tmo
+        ldx #>s_tmo
+        sec
+        rts
+@lerr:  lda #<s_lfail
+        ldx #>s_lfail
+        sec
+        rts
+
+.endif
+
+; tnet: A = a byte from the line. C set: telnet's, not data. tn_st: 0
+; data, 1 after IAC, 2 after WILL/WONT/DO/DONT (tn_cmd), 3 in SB, 4 IAC
+; in SB. A data $FF (IAC IAC) leaves tn_st 0 and comes back with C clear
+tnet:   ldx tn_st
+        bne @st
+        cmp #IAC
+        bne @dat
+        lda #1
+        sta tn_st
+        sta tnseen
+        sec
+        rts
+@dat:   clc
+        rts
+@st:    cpx #1
+        bne @s2
+        ldx #0
+        stx tn_st
+        cmp #IAC            ; IAC IAC: a $FF
+        beq @dat
+        cmp #250            ; SB
+        bne @c
+        lda #3
+        sta tn_st
+        lda #0
+        sta tn_sbn
+        sec
+        rts
+@c:     cmp #251            ; WILL WONT DO DONT: an option follows
+        bcc @used           ; the rest (NOP, GA, ...): nothing
+        sta tn_cmd
+        lda #2
+        sta tn_st
+@used:  sec
+        rts
+@s2:    cpx #2
+        bne @s3
+        ldx #0
+        stx tn_st
+        ldx tn_cmd
+        cpx #251            ; WILL: DO for ECHO and SGA, else DONT
+        bne @do
+        ldx #253
+        cmp #1
+        beq @snd
+        cmp #3
+        beq @snd
+        ldx #254
+        bne @snd
+@do:    cpx #253            ; DO: WILL for TTYPE and NAWS, else WONT
+        bne @used           ; (WONT, DONT: nothing to say)
+        ldx #251
+        cmp #24
+        beq @snd
+        cmp #31
+        beq @naws
+        ldx #252
+@snd:   sta out+2
+        stx out+1
+        lda #IAC
+        sta out
+        ldx #3
+        jsr putn
+        sec
+        rts
+@naws:  lda #<s_naws        ; WILL NAWS, then the size
+        ldy #>s_naws
+        ldx #s_naws_n
+        jsr putp
+        sec
+        rts
+@s3:    cpx #3
+        bne @s4
+        cmp #IAC
+        bne @sbd
+        lda #4
+        sta tn_st
+        sec
+        rts
+@sbd:   ldx tn_sbn          ; the option, then its first byte
+        cpx #2
+        bcs @used
+        sta tn_sbo,x
+        inc tn_sbn
+        sec
+        rts
+@s4:    ldx #3              ; IAC in SB: SE ends it, anything else is data
+        stx tn_st
+        cmp #240
+        bne @used
+        ldx #0
+        stx tn_st
+        lda tn_sbo          ; TTYPE SEND: our type
+        cmp #24
+        bne @used
+        lda tn_sbo+1
+        cmp #1
+        jne @used
+        lda mode
+        beq @tp
+        lda #<s_tta
+        ldy #>s_tta
+        ldx #s_tta_n
+        bne @tt
+@tp:    lda #<s_ttp
+        ldy #>s_ttp
+        ldx #s_ttp_n
+@tt:    jsr putp
+        sec
+        rts
+.endif
 
 ; fail: the message at A/X on stderr, exit code 1
 fail:   jsr eprint
@@ -596,10 +1472,13 @@ cur_draw:
         bne @r
         lda curvis
         beq @r
+.ifdef TELNET
         lda mode
         bne @a
         jsr psync
-@a:     lda row
+@a:
+.endif
+        lda row
         sta cur_r
         tax
         jsr rowptr
@@ -625,8 +1504,9 @@ cur_hide:
         sta cur_on
 @r:     rts
 
+.ifdef TELNET
 ; ---------------------------------------------------------------------
-; PETSCII mode: the KERNAL draws
+; PETSCII mode (telnet): the KERNAL draws
 
 ; pfeed: A = one byte from the line, in PETSCII mode
 pfeed:  ldx pe              ; ESC pending: is it ESC [ ?
@@ -703,19 +1583,27 @@ links:  ldx #24
 ; ---------------------------------------------------------------------
 ; the switch between the modes
 
+.endif
+
 ; clrkey: CTRL-A c, a clear screen in the starting colour with reverse off
 ; (in ANSI mode all attributes, as ESC c resets them). Only the display:
 ; nothing goes on the line. Our cursor first: it would put its old cell
 ; back on the cleared screen.
 clrkey: jsr cur_hide
+        lda VIC_D018        ; lowercase
+        ora #2
+        sta VIC_D018
         lda savcol          ; the colour at the start, as quit puts back
         and #15             ; (defcol may be one the line left on when it
         sta defcol          ; switched to ANSI)
+.ifdef TELNET
         lda mode
         beq @pet
+.endif
         jsr reset
         jsr clr_all
         jmp home
+.ifdef TELNET
 @pet:   lda defcol
         sta KV_CLR
         lda #0
@@ -723,8 +1611,39 @@ clrkey: jsr cur_hide
         sta KV_QTSW
         sta KV_INSRT
         jmp pclear
+.endif
 
-; switch: Ctrl-A p
+.ifdef TELNET
+; toggle: CTRL-A p, the other mode for the display and the keys, on a screen
+; as CTRL-A c leaves it, with the mode's name
+toggle: jsr cur_hide
+        lda #0
+        sta ca
+        lda mode
+        beq @ansi
+        jsr enter_pet
+        ldy #1
+        ldx #t_pet - t_ansi
+        bne @do
+@ansi:  jsr enter_ansi
+        ldy #0
+        ldx #0
+@do:    sty pmode
+        stx ip
+        jsr clrkey
+@l:     ldx ip
+        lda t_ansi,x
+        beq @r
+        ldy mode
+        beq @p
+        jsr afeed
+        jmp @n
+@p:     jsr pfeed
+@n:     inc ip
+        bne @l
+@r:     rts
+
+; switch: Ctrl-A p from the line
 switch: lda mode
         beq enter_ansi      ; PETSCII -> ANSI
         jsr enter_pet       ; ANSI -> PETSCII, on a clear screen
@@ -752,6 +1671,8 @@ enter_pet:
         clc
         jmp PLOT
 
+.endif
+
 ; enter_ansi: the KERNAL's cursor and colour become ours; the lowercase
 ; charset (the ANSI tables are for it), locked
 enter_ansi:
@@ -775,6 +1696,7 @@ enter_ansi:
 
 ; ---------------------------------------------------------------------
 ; feed: A = one byte from the line
+.ifdef TELNET
 feed:   ldx ca              ; Ctrl-A seen: is this the 'p'?
         beq @nca
         ldx #0
@@ -794,6 +1716,9 @@ feed:   ldx ca              ; Ctrl-A seen: is this the 'p'?
 @go:    ldx mode
         bne afeed
         jmp pfeed
+.else
+feed:                       ; (screen: ANSI only)
+.endif
 
 ; afeed: A = one byte from the line, in ANSI mode
 afeed:  cmp #$20
@@ -1412,8 +2337,7 @@ reply:  sta r0
         sty r1
         lda #0
         sta r1+1
-        lda fd
-        jmp SYS_WRITE
+        jmp lwrite
 
 ; CSI ... m: colours and attributes
 c_sgr:  ldx #0
@@ -1716,16 +2640,67 @@ s_da:   .byte $1b, "[?1;0c"
 
 ktab:   .byte $91, $11, $1d, $9d    ; CRSR up down right left
 ltab:   .byte "ABCD"
+.ifndef TELNET
 s_welcome: .byte "Welcome to screen.", 10, "Connecting to ", 0
+.endif
 s_dots: .byte "...", 10, 0
-s_help: .byte "C-a: k)quit h)hangup c)clear C-a)C-a", 10, 0  ; at most 39 wide
+.ifdef TELNET
+s_help: .byte "C-a: k)close c)clear C-a)C-a", 10   ; at most 39 wide
+        .byte "     p)PETSCII/ANSI", 10, 0
+.else
+s_help: .byte "C-a: k)quit h)hangup c)clear C-a)C-a", 10, 10, 0
+.endif
+.ifdef TELNET
 s_ansi: .byte "ANSI mode", 10, 10, 0
 s_pet:  .byte "PETSCII mode", 10, 10, 0
+.endif
+.ifdef TELNET
+s_bye:  .byte 12, "Connection closed.", 10, 0
+.else
 s_bye:  .byte 12, "[screen is terminating]", 10, 0
+.endif
+.ifdef TELNET
+t_ansi: .byte "ANSI mode", 13, 10, 10, 0
+t_pet:  .byte "PETSCII MODE", 13, 13, 0   ; (in PETSCII: petscii mode)
+.endif
+words:  .byte 0
+w_con:  .byte "CONNECT"
+w_sp:   .byte 0
+w_nc:   .byte "NO CARRIER"
+w_end:
 s_esc:  .byte "+++"
 s_ath:  .byte "ATH", 13
-s_usage: .byte "usage: screen [-p] /dev/ttyS0", 10, 0
+.ifdef TELNET
+s_usage: .byte "usage: telnet [-p] host [port]", 10, 0
+s_notty: .byte "telnet: needs the console", 10, 0
+s_nomodem: .byte "telnet: no modem on /dev/ttyS0", 10, 0
+.ifdef UCI
+s_ucioff: .byte "telnet: UCI disabled: turn on the Ultimate's command interface", 10, 0
+.endif
+s_dev:  .byte "/dev/ttyS0", 0
+s_try:  .byte "Trying ", 0
+s_conn: .byte "Connected to ", 0
+s_dotnl: .byte ".", 10, 0
+s_nl:   .byte 10, 0
+s_unable: .byte "telnet: Unable to connect: ", 0
+s_tmo:  .byte "timed out", 0
+s_lfail: .byte "the line failed", 0
+s_closed: .byte 12, "Connection closed by foreign host.", 10, 0
+s_atdt: .byte "ATDT"
+s_pbook: .byte "/etc/phonebook", 0
+s_tn:   .byte "telnet: ", 0
+s_notin: .byte ": not in /etc/phonebook", 10, 0
+s_23:   .byte ":23"
+s_naws: .byte IAC, 251, 31, IAC, 250, 31, 0, 40, 0, 25, IAC, 240
+s_naws_n = * - s_naws
+s_tta:  .byte IAC, 250, 24, 0, "ANSI", IAC, 240
+s_tta_n = * - s_tta
+s_ttp:  .byte IAC, 250, 24, 0, "PETSCII", IAC, 240
+s_ttp_n = * - s_ttp
+.else
+s_usage: .byte "usage: screen /dev/ttyS0", 10, 0
 s_notty: .byte "screen: needs the console", 10, 0
+.endif
 
 .segment "BSS"
 ibuf:   .res BUFSZ
@@ -1734,7 +2709,7 @@ out:    .res 3
 devp:   .res 2
 fd:     .res 1
 prefix: .res 1
-pmode:  .res 1          ; 1: -p, PETSCII keys
+pmode:  .res 1          ; 1: PETSCII keys (-p, CTRL-A p)
 savcol: .res 1
 savbd:  .res 1
 savbg:  .res 1
@@ -1743,6 +2718,34 @@ cidle:  .res 1          ; TTY_ST with no call
 cmask:  .res 1          ; the carrier bit: DCD_MASK or DSR_MASK (1 = off)
 incall: .res 1          ; 1: the carrier is on
 known:  .res 1          ; 1: a carrier bit was seen to change
+online: .res 1          ; 1: a call is up, or no modem is there (watch)
+byemsg: .res 2          ; what quit prints
+.ifdef TELNET
+argi:   .res 1
+hostp:  .res 2
+portp:  .res 2          ; (high byte 0: none)
+plain:  .res 1
+cmd:    .res 80         ; ATDT"host:port" CR
+cmdl:   .res 1
+lbf:    .res 40         ; the modem's line while dialing
+llen:   .res 1
+dbol:   .res 1
+dkind:  .res 1          ; the line: 'C' CONNECT, 'F' a failure, 0 other
+dl:     .res 1          ; the deadline (jiffies, low 16 bits)
+dh:     .res 1
+p0:     .res 1          ; ibuf from here to n came after CONNECT
+tn_st:  .res 1
+tn_cmd: .res 1
+tn_sbn: .res 1
+tn_sbo: .res 2          ; SB: the option and its first byte
+tnseen: .res 1          ; the far end has sent an IAC
+ehost:  .res MAXHOST+1  ; the host of a phonebook entry
+.ifdef UCI
+uport:  .res 2          ; the port (mkuci)
+.endif
+pbk:    .res PBMAX      ; /etc/phonebook
+.endif
+wi:     .res 1          ; watch: the next letter
 n:      .res 1
 ip:     .res 1
 mode:   .res 1          ; 0 PETSCII, 1 ANSI

@@ -6,6 +6,9 @@
 ; the process's save area, then restores another process the same way and
 ; returns (plp/rts) into *that* process's call to sched.
 .include "k.inc"
+.ifdef UP9600
+.import up_icr
+.endif
 .import con_raw
 .export sys_fg, sigint_fg, sigtstp_fg, clk_tick, sched_found
 
@@ -286,7 +289,11 @@ wakeup:
 irq:
         cld
         inc in_irq
+.ifdef UP9600
+        jsr up_icr          ; acknowledge CIA 1; comes back only for a jiffy
+.else
         lda $dc0d           ; acknowledge CIA1 timer
+.endif
         jsr UDTIM
         jsr SCNKEY
         inc ticks

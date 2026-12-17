@@ -1,0 +1,21 @@
+# telnet @id dials an entry: id=host[:port] (port 23 if none)
+# sources and thanks: docs/terminal.md, The phonebook
+# C64 BBSes, PETSCII: telnet -p @id
+1=c64u.club:6400 C64 Ultimate club
+2=particlesbbs.dyndns.org:6400 Particles
+3=cottonwoodbbs.dyndns.org:6502 Cottonwood
+4=borderlinebbs.dyndns.org:6400 Borderline
+5=oasisbbs.hopto.org:6400 The Oasis
+6=bbs.retrocampus.com Retrocampus (menu)
+7=citadel64.thejlab.com:6400 Citadel 64
+8=tacopronto.bbs.io:2064 Taco Pronto
+9=bbs.p2i-lab.com:6400 P2I Lab (EN/FR)
+10=deltacity.se:2323 Delta City (SE)
+11=bbs.sydbolton.ca:6502 Syd Bolton's, text
+# old school Unix and friends: telnet @id
+20=telehack.com Telehack: ARPANET, Unix
+21=sdf.org SDF public access Unix
+22=nethack.alt.org NetHack
+23=freechess.org:5000 Free Internet Chess
+24=towel.blinkenlights.nl Star Wars in ASCII
+25=bbs.fozztexx.com Level 29 BBS

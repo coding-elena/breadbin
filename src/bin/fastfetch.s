@@ -3,6 +3,12 @@
 .include "../../include/version.inc"
 .import print, newline, print_dec, print_dec_w, pw_find_uid, pw_name
 .importzp lp1
+.ifdef UCI
+; The U64 disk: a row for the command interface (tty_on bit 2, found at
+; boot), and the model query takes the interface first (ucinet.s): a
+; program on the network (telnet, lmb) keeps it, and the query is skipped
+.import uci_claim, uci_close
+.endif
 
 ; tty_on lives in the kernel's LOWDATA ($02A7, first variable of tty.s):
 ; bit 7 set = a 6551 ACIA (SwiftLink / Turbo232) was found at boot.
@@ -18,6 +24,12 @@ VIC_CTRL1  = $d011              ; bit 7: bit 8 of the raster line
 VIC_RASTER = $d012
 PAL_LINE   = 288                ; PAL has lines up to 311, NTSC up to 262
 VIDEO_WAIT = 12                 ; jiffies to look for it (about 10 frames)
+
+; The text has 19 columns: 40 less the logo, a space and the last column (a
+; character there ends the row, and the newline would leave an empty one)
+TEXT_W  = 19
+USER_W  = TEXT_W - 9            ; "@breadbin"
+THEME_W = TEXT_W - 7            ; "Theme: "
 
 .segment "CODE"
 start:
@@ -131,6 +143,9 @@ start:
         ldx #>s_theme_default
         jsr copy_theme
 @theme_done:
+        lda #0                  ; names too long for the row are cut
+        sta theme_name+THEME_W
+        sta pw_name+USER_W
 
         ; 2. Print row by row: logo slice + one info handler.
         ; row_idx is the only loop state (print/handlers clobber A/X/Y);
@@ -243,12 +258,10 @@ print_cpu:
         lda cpu_type
         beq @plain_c64
         cmp #1
-        beq @c128_slow
+        beq @c128
         cmp #2
-        beq @c128_fast
-        cmp #3
         beq @u64
-        ; type 4 = Elite-II / C64 Ultimate speed table
+        ; type 3 = Elite-II / C64 Ultimate speed table
         lda #<s_cpu_u64e
         ldx #>s_cpu_u64e
         jsr print
@@ -257,11 +270,7 @@ print_cpu:
         ldx #>s_cpu_u64
         jsr print
         jmp @print_mhz
-@c128_fast:
-        lda #<s_cpu128_fast
-        ldx #>s_cpu128_fast
-        jmp print
-@c128_slow:
+@c128:
         lda #<s_cpu128
         ldx #>s_cpu128
         jmp print
@@ -304,22 +313,12 @@ detect_video:
         rts
 
 ; Determine the CPU family and configured clock without measuring time.
-; cpu_type: 0=C64, 1=C128 slow, 2=C128 fast, 3=U64, 4=U64E/Elite-II.
+; cpu_type: 0=C64, 1=C128, 2=U64, 3=U64E/Elite-II.
 detect_cpu:
         lda is128
         beq @check_u64
-        lda $d030               ; C128 CLKRATE bit 0: 0=1MHz, 1=2MHz
-        and #$01
-        beq @c128_slow
-        lda #2
+        lda #1                  ; (always 1 MHz: breadbin doesn't run at 2)
         sta cpu_type
-        lda #2
-        sta cpu_mhz
-        rts
-@c128_slow:
-        lda #1
-        sta cpu_type
-        lda #1
         sta cpu_mhz
         rts
 
@@ -332,7 +331,23 @@ detect_cpu:
 @uci_found:
         ; UCI presence proves Ultimate-family hardware, not the exact model.
         ; Query $04/$28 to distinguish the 48MHz U64 from Elite-II/C64U.
+.ifdef UCI
+        lda TTY_ON
+        and #TTY_UCI
+        beq @ucraw
+        jsr uci_claim
+        bcs @ucbusy
         jsr uci_get_model
+        jsr uci_close
+        jmp @ucasked
+@ucbusy: lda #0
+        sta is_u64
+        sta is_u64e
+        beq @ucasked
+@ucraw:
+.endif
+        jsr uci_get_model
+@ucasked:
         lda is_u64
         bne @read_u64_speed
         ; Older firmware may not return model text. A live $D031 is
@@ -352,13 +367,13 @@ detect_cpu:
         beq @u64_table
         lda u64e_speed_table,x
         sta cpu_mhz
-        lda #4
+        lda #3
         sta cpu_type
         rts
 @u64_table:
         lda u64_speed_table,x
         sta cpu_mhz
-        lda #3
+        lda #2
         sta cpu_type
         rts
 @u64_default:
@@ -367,9 +382,9 @@ detect_cpu:
         sta cpu_mhz
         lda is_u64e
         beq :+
-        lda #4
+        lda #3
         bne :++
-:       lda #3
+:       lda #2
 :       sta cpu_type
         rts
 @plain:
@@ -498,12 +513,31 @@ uci_get_model:
 print_serial:
         bit TTY_ON
         bpl @off
+        lda TTY_ON          ; bit 4: the userport, not a cartridge
+        and #$10
+        bne @up
         lda #<s_ser_on
         ldx #>s_ser_on
+        jmp print
+@up:    lda #<s_ser_up
+        ldx #>s_ser_up
         jmp print
 @off:   lda #<s_ser_off
         ldx #>s_ser_off
         jmp print
+
+.ifdef UCI
+print_uci:
+        lda TTY_ON
+        and #TTY_UCI
+        beq @off
+        lda #<s_uci_on
+        ldx #>s_uci_on
+        jmp print
+@off:   lda #<s_uci_off
+        ldx #>s_uci_off
+        jmp print
+.endif
 
 print_mem_str:
         lda #<s_mem_prefix
@@ -613,17 +647,27 @@ l_07: .byte " $$$$       ;;;;;  ", 0
 l_08: .byte "  $$$.      ;;;;;;;", 0
 l_09: .byte "  '$$$$$$$$$       ", 0
 l_10: .byte "     $$$$$$        ", 0
+.ifdef UCI
+l_11: .byte "                   ", 0
+.endif
 
 row_ptrs:
         .word l_00, l_01, l_02, l_03, l_04
         .word l_05, l_06, l_07, l_08, l_09, l_10
+.ifdef UCI
+        .word l_11
+.endif
         .word 0
 
 ; One handler per logo row (same index as row_ptrs)
 handlers:
         .word print_username, print_os, print_kernel, print_uptime_str
         .word print_shell, print_res, print_theme, print_cpu
+.ifdef UCI
+        .word print_mem_str, print_serial, print_uci, print_reu_str
+.else
         .word print_mem_str, print_serial, print_reu_str
+.endif
 
 s_at_host:    .byte "@breadbin", 0
 s_os:         .byte "OS: breadbin ", BB_VERSION, 0
@@ -640,7 +684,6 @@ s_theme_default:.byte "green", 0
 p_theme:      .byte "/etc/theme", 0
 s_cpu:        .byte "CPU: 6510 @ 1.0MHz", 0
 s_cpu128:     .byte "CPU: 8502 @ 1.0MHz", 0
-s_cpu128_fast:.byte "CPU: 8502 @ 2.0MHz (fast)", 0
 s_cpu_u64:    .byte "CPU: U64 @ ", 0
 s_cpu_u64e:   .byte "CPU: U64E @ ", 0
 s_mhz:        .byte "MHz", 0
@@ -651,12 +694,22 @@ u64_speed_table:
 u64e_speed_table:
         .byte 1,2,3,4,6,8,10,12,14,16,20,24,32,40,48,64
 s_ser_on:     .byte "Serial: 6551 ACIA", 0
+s_ser_up:     .byte "Serial: UP9600", 0
 s_ser_off:    .byte "Serial: no card", 0
+.ifdef UCI
+s_uci_on:     .byte "UCI: enabled", 0
+s_uci_off:    .byte "UCI: disabled", 0
+.endif
 s_mem_prefix: .byte "Memory: ", 0
 s_slash:      .byte " / ", 0
 s_kb:         .byte "k", 0
 s_reu_prefix: .byte "REU: ", 0
 s_geo_prefix: .byte "GeoRAM: ", 0
+
+; the fixed texts fit (the versions may get longer)
+.assert s_kernel - s_os - 1 <= TEXT_W, error, "fastfetch: OS line too long"
+.assert s_up_prefix - s_kernel - 1 <= TEXT_W, error, "fastfetch: kernel line too long"
+.assert s_res - s_shell - 1 <= TEXT_W, error, "fastfetch: shell line too long"
 
 .segment "BSS"
 uid:         .res 1

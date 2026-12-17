@@ -99,51 +99,194 @@ At boot the emulator answers Breadbin's `AT` probe, so the line is marked as a m
 atdt"bbs.example.org:6400"
 ```
 
-The emulator supports outgoing calls, not incoming connections, and implements a subset of WiFi-modem AT commands. With its default `--telnet auto`, Telnet negotiation is enabled for port 23; use `--telnet on` when dialing a Telnet service on another port. See the [wifitcpser README](https://github.com/coding-elena/wifitcpser) for its commands and options.
+With `--profile sixfour` it plays a WiFi SIXFOUR card instead, for the UP9600 build (below). The emulator implements a subset of WiFi-modem AT commands. With its default `--telnet auto`, Telnet negotiation is enabled for port 23; use `--telnet on` when dialing a Telnet service on another port. See the [wifitcpser README](https://github.com/coding-elena/wifitcpser) for its commands and options.
 
-## Calling out: screen
+## A terminal on the line: screen
 
-`screen /dev/ttyS0` turns the C64 into an ANSI (VT100) terminal on the serial line, 40 x 25 in colour. With tcpser, dial a BBS or a telnet host with `atdt host:port`:
+`screen /dev/ttyS0` turns the C64 into an ANSI (VT100) terminal on the serial line, 40 x 25 in colour: a direct serial connection, as on Unix. It sends what you type and shows what comes: for a terminal or another computer on a cable, or a modem you drive by hand with AT commands (its settings, `ATI`, a call dialed with `atdt`), and it can hang that call up. To call a BBS or a telnet host, use [`telnet`](#calling-out-telnet): it dials by itself, and has PETSCII too.
 
 ```
 screen /dev/ttyS0
-atdtoasisbbs.hopto.org:6400
+C-a: k)quit h)hangup c)clear C-a)C-a
 ```
 
-- **CTRL-A k** quits (the screen is cleared), **CTRL-A CTRL-A** sends a CTRL-A, **CTRL-A h** hangs up the modem and stays in `screen` (on a modem line only), **CTRL-A c** clears the screen and puts the default colour back with reverse off (in ANSI mode every attribute goes back to its default, as `ESC c` does); nothing is sent on the line. The letters after CTRL-A are lowercase only: with SHIFT they do nothing. On a modem line, CTRL-A k hangs up first: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up; tcpser closes the call). That takes about 2.5 s; without a call the modem just answers `OK`. When `screen` has seen the call end (the carrier went off), CTRL-A h and CTRL-A k send nothing and skip the wait. `screen` follows the carrier from the ACIA status the kernel keeps: the first of DCD (bit 5) or DSR (bit 6) to come on after it starts is the call's carrier, DSR only if DSR alone came on. A 6551 card shows the carrier on DCD; VICE's C64 ACIA with IP232 (`-rsdev1ip232`) keeps DCD on and shows it on DSR. If neither bit ever changes (VICE without IP232, a modem set to `AT&C0`), `screen` can't tell and always hangs up as above. On a terminal line nothing is sent.
+- **CTRL-A k** quits (the screen is cleared), **CTRL-A c** clears the screen and puts every attribute back to its default, as `ESC c` does, with the lowercase charset, **CTRL-A CTRL-A** sends a CTRL-A. The letters after CTRL-A are lowercase only: with SHIFT they do nothing.
+- **Hanging up**, on a modem line (on a terminal line both send nothing):
+  - **CTRL-A h** hangs up the modem, always, and stays in `screen`: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up), about 2.5 s. Without a call the modem just answers `OK`.
+  - **CTRL-A k** hangs up the same way first only if a call is up, and then quits; with no call it just quits.
+  - A call is up from the modem's `CONNECT` at the start of a line, or the carrier coming on, until `NO CARRIER` or the carrier going off. The carrier comes from the ACIA status the kernel keeps: the first of DCD (bit 5) or DSR (bit 6) to come on after `screen` starts, DSR only if DSR alone came on. A 6551 card shows it on DCD; VICE's C64 ACIA with IP232 (`-rsdev1ip232`) keeps DCD on and shows it on DSR. The UP9600 card has none: there the words count. These need the modem's answers in words (`ATV1`); with neither (`ATV0` and no carrier), CTRL-A k leaves the call up: use CTRL-A h.
 - The C64's keys become what an ANSI terminal sends:
 
   | C64 key | Sent |
   |---|---|
   | RETURN | CR (`$0D`) |
-  | INST/DEL | BS (`$08`): the Hayes backspace (tcpser's `S5`), so `atdt` lines can be corrected; most BBSes take it too |
+  | INST/DEL | BS (`$08`): the Hayes backspace (tcpser's `S5`), so AT commands typed to a modem can be corrected; most hosts take it too |
   | cursor keys | `ESC [ A` / `B` / `C` / `D` |
   | CLR/HOME | nothing: like CTRL-A, it is the prefix |
   | SHIFT CLR/HOME | form feed (`$0C`, CTRL-L) |
-  | CTRL-letters | `$01`-`$1A`, except CTRL-A (the prefix) and those that are the same key code as a C64 key: CTRL-M (RETURN), CTRL-Q (cursor down), CTRL-S (HOME: the prefix), CTRL-T (INST/DEL) |
+  | CTRL-letters | `$01`-`$1A`, except CTRL-A (the prefix), CTRL-C (`$03`, RUN/STOP's code: it ends the program as RUN/STOP does) and those that are the same key code as a C64 key: CTRL-M (RETURN), CTRL-Q (cursor down), CTRL-S (HOME: the prefix), CTRL-T (INST/DEL) |
   | F1-F8, CTRL and C= colour keys | nothing |
-  | RUN/STOP | ends `screen` at once, without hanging up or putting the console's colours back: use CTRL-A k |
+  | RUN/STOP | ends `screen` (or `telnet`) at once, without hanging up or putting the console's colours and lowercase charset back: use CTRL-A k (`theme` puts both back afterwards) |
 
   A host that wants DEL (`$7F`) to erase, such as a Linux shell with `stty erase ^?`, sees BS instead: use `stty erase ^H` there (bash's line editor takes both).
-- `screen -p /dev/ttyS0` is a PETSCII terminal instead, for C64 BBSes: what arrives goes to the C64's own CHROUT (colours, reverse, cursor codes, clear, INST/DEL; quote and insert mode are switched off after every byte, as C64 terminal programs do, so a control code always acts; `$93` clears the screen without CHROUT, about five times faster, because BBS pictures start with several clears and at 9600 baud the KERNAL's slow ones made `screen` fall behind and lose bytes), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`, graphics and colour keys too. The case can change: the BBS may send `$0E`/`$8E` (lower and upper case), and SHIFT+C= switches it. `$08`/`$09` (lock and unlock) are ignored. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
-- The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults. Going to PETSCII clears the screen; going to ANSI keeps the text on it. A CTRL-A followed by anything else is passed on as usual.
-- Once the terminal is up, `screen` prints the help line (the CTRL-A keys) and the mode it starts in (`ANSI mode` or `PETSCII mode`).
-- While it runs the line is in binary mode: every byte passes as it is, both ways. In ANSI mode what arrives is drawn straight into screen RAM; in PETSCII mode the KERNAL draws it.
-- On CTRL-A k the screen is cleared and the console's text, border and background colours, its lowercase charset and its charset lock come back, whatever the BBS changed.
+- While it runs the line is in binary mode: every byte passes as it is, both ways, and what arrives is drawn straight into screen RAM.
+- On CTRL-A k the screen is cleared and the console's text, border and background colours, its lowercase charset and its charset lock come back, whatever the far end changed.
 - Understood: cursor movement and positioning, erasing (`J`, `K`, `X`), inserting and deleting lines and characters, the scroll region, save and restore, foreground colours 30-37 and 90-97 with bold as bright, background colours 40-47 and 100-107, reverse video, wrapping, and the replies to `ESC [ 6 n` (cursor position) and `ESC [ c`, which BBSes use to detect ANSI. Bytes `$80`-`$FF` are code page 437: box drawing and blocks become PETSCII graphics, accented letters plain ones.
 - Not understood: string sequences (`ESC _`, `ESC P`, `ESC ]` up to `ESC \`). Their text shows on the screen: Synchronet's terminal check prints `SyncTERM:Q;libsndfile` there; the rest of its screen is drawn as usual.
-- DEL: the C64 erases nothing by itself; the far end's echo does. In ANSI mode BS and DEL from the line only move the cursor left (a BBS erases with BS, space, BS); in PETSCII mode a `$14` from the line deletes, as on a C64.
+- DEL: the C64 erases nothing by itself; the far end's echo does. BS and DEL from the line only move the cursor left (a BBS erases with BS, space, BS); in `telnet -p` a `$14` from the line deletes, as on a C64.
 - Background colours: the C64 has one background for the whole screen and one colour a cell, so a character on an ANSI background is drawn reversed in the background's colour (its shape shows in the screen's own background, and its foreground colour is lost), and erasing on a background fills with reversed spaces. A background the same as the screen's counts as none.
 - Not on a C64 screen: 80 columns (positions past column 40 stay on the last one). Most BBSes ask how wide the screen is: answer 40. A BBS that asks about linefeeds wants yes: a CR alone only returns to the start of the line.
-- It runs on the console only. On a modem line no `login` runs there. Without a modem, `init`'s login on `/dev/ttyS0` waits while `screen` runs (the line is `screen`'s alone in binary mode) and answers again after CTRL-A k.
+- Not on a C64 screen: 80 columns (positions past column 40 stay on the last one). Most BBSes ask how wide the screen is: answer 40. A BBS that asks about linefeeds wants yes: a CR alone only returns to the start of the line.
+- It runs on the console only. On a modem line no `login` runs there (on the UP9600 build `mgetty` does, and leaves the line to `screen`). Without a modem, `init`'s login on `/dev/ttyS0` waits while `screen` runs (the line is `screen`'s alone in binary mode) and answers again after CTRL-A k.
+
+## Calling out: telnet
+
+`telnet` dials by itself and is the terminal of the call, as on Unix:
+
+```
+telnet bbs.example.org 6400      ANSI (VT100)
+telnet -p bbs.example.org 6400   PETSCII, for C64 BBSes
+telnet host.example.org          port 23
+```
+
+```
+Trying bbs.example.org...
+Connected to bbs.example.org.
+C-a: k)close c)clear C-a)C-a
+     p)PETSCII/ANSI
+```
+
+- It needs a modem line. It sends `ATDT"host:port"` (no quotes on a WiFi SIXFOUR or an Ultimate's modem) and waits up to a minute. A modem that answers `NO ANSWER`, `BUSY`, `NO CARRIER` or `ERROR` gives `telnet: Unable to connect: NO ANSWER` (exit code 1).
+- From then on it is a terminal as `screen` is, with the same ANSI display and keys, and more. **CTRL-A k** (or **h**) hangs up and quits with `Connection closed.`: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up), about 2.5 s. When the far end hangs up, `telnet` says `Connection closed by foreign host.` and quits: it follows the call as `screen` does: the carrier, and the modem's `NO CARRIER` at the start of a line. Unix's escape key, CTRL-], can't be typed on a C64 (its code is cursor right), so the escape is CTRL-A, as in `screen`.
+- **CTRL-A p** changes between PETSCII and ANSI, the display and the keys, on a clear screen that shows the new mode's name. **CTRL-A c** clears as in `screen` (in PETSCII: the default colour, reverse off).
+- **PETSCII** (`-p`, for C64 BBSes): what arrives goes to the C64's own CHROUT (colours, reverse, cursor codes, clear, INST/DEL; quote and insert mode are switched off after every byte, as C64 terminal programs do, so a control code always acts; `$93` clears the screen without CHROUT, about five times faster, because BBS pictures start with several clears and at 9600 baud the KERNAL's slow ones made the terminal fall behind and lose bytes), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`, graphics and colour keys too. The case can change: the BBS may send `$0E`/`$8E` (lower and upper case), and SHIFT+C= switches it. `$08`/`$09` (lock and unlock) are ignored. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
+- The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults. Going to PETSCII clears the screen; going to ANSI keeps the text on it. A CTRL-A followed by anything else is passed on as usual.
+- INST/DEL is `$14` in PETSCII (the call is up: a C64 BBS wants it), BS in ANSI.
+- **Telnet options.** A telnet server mixes commands into the data (`IAC`, byte 255, then a command), to agree on how the session works. Without a client that answers them they show as odd characters, and some servers wait. Zimodem and wifitcpser (on port 23) handle them; a WiFi SIXFOUR (after `mgetty`'s `ATNET0`) and an Ultimate's modem pass them on, and `telnet` answers them itself:
+
+  | The server says | telnet answers |
+  |---|---|
+  | `WILL ECHO`, `WILL SGA` (it echoes, keys go one at a time) | `DO`: yes |
+  | `DO TTYPE`, then asks for it | `WILL`, then `ANSI` or `PETSCII` (the display mode) |
+  | `DO NAWS` (the window size) | `WILL`, then 40 x 25 |
+  | any other `WILL` / `DO` | `DONT` / `WONT` |
+
+  A data byte 255 (PETSCII's pi) comes as `IAC IAC` and is shown once; a 255 typed goes out doubled. Once the server has sent telnet commands, RETURN goes as CR NUL, a telnet server's end of line; to a BBS that sends none, as CR.
+- `screen` stays for a direct connection: a terminal or cable on the line, or the modem itself (AT commands, its settings).
+
+### The phonebook: telnet @id
+
+`telnet @1` dials entry 1 of `/etc/phonebook`, one entry a line, `id=host[:port]` (port 23 if none), as wifitcpser's phonebook files. Text after a space is a note, and other lines (`#` comments) are skipped. `cat /etc/phonebook` lists it, `edit /etc/phonebook` changes it. (Not `#1`: the shell takes `#` for a comment.) Breadbin's own list works with any modem; the modems' phonebooks (`ATDS1` on a WiFi SIXFOUR, `ATDT5551212` on Zimodem, none on an Ultimate) are for `screen`.
+
+The disk comes with some that answered in December 2026: C64 BBSes as 1–11 (`telnet -p @1`, PETSCII), and old-school hosts from 20, in ANSI:
+
+| id | Host | |
+|---|---|---|
+| 1 | c64u.club:6400 | C64 Ultimate club |
+| 2–5 | Particles, Cottonwood, Borderline, The Oasis | the classic C64 boards |
+| 6 | bbs.retrocampus.com | a menu: choose the C64 |
+| 7–11 | Citadel 64, Taco Pronto, P2I Lab, Delta City, Syd Bolton's | |
+| 20 | telehack.com | Telehack |
+| 21 | sdf.org | SDF, a public access Unix |
+| 22 | nethack.alt.org | NetHack |
+| 23 | freechess.org:5000 | the Free Internet Chess Server |
+| 24 | towel.blinkenlights.nl | Star Wars in ASCII |
+| 25 | bbs.fozztexx.com | Level 29 BBS |
+
+BBSes come and go: an entry that no longer answers gives `telnet: Unable to connect`.
+
+**Where the list comes from.** Thanks to:
+
+- the [Telnet BBS Guide](https://www.telnetbbsguide.com/bbs/software/petscii-bbs/list/detail), its list of PETSCII boards (c64u.club, Citadel 64, Taco Pronto, P2I Lab, Syd Bolton's, Retrocampus);
+- the speed dials that WiFi modem firmwares come with: Paul Rickards' [ESP8266 virtual modem](https://github.com/RolandJuno/esp8266_modem), which the WiFi SIXFOUR runs (Level 29, Cottonwood, Borderline, Particles), and the [C64 WiFi modem](https://github.com/DrZingo/c64-wifimodem) firmware (Delta City);
+- The Oasis BBS, the board this guide's `screen` example has always dialed;
+- [telnet.org's Places to Telnet](https://telnet.org/htm/places.htm) and [Telehack](https://telehack.com/telehack.html) for the old-school hosts;
+- the sysops who keep these boards and hosts running, for free.
+
+Every entry was checked by calling it in December 2026; four of the firmwares' boards no longer answered and were left out.
+
+**Telehack** (`telnet @20`) recreates the ARPANET and Usenet of the early 1980s. Its prompt is a `.`; `help` lists the commands. Without an account there are games and toys (`2048`, `minesweeper`, `eliza`, `starwars`, `figlet`, `phoon`), `finger`, `netstat` and `uumap` for the old network, and `rfc` to read the RFCs; `newuser` makes an account, for the rest (logging into its simulated hosts among them). It asks the terminal where the cursor is (`ESC [6n`) to learn the screen's width, and `telnet` answers, so its text fits 40 columns where it can; things drawn for 80 columns (`starwars`) wrap. CTRL-C stops a command.
+
+**SDF** (`telnet @21`) is the Super Dimension Fortress, a public access Unix (NetBSD) running since 1987. It shows `if new, login 'new'`: at `login:` type `new`, and `new` again if a password is asked, to make a free account; then log in with yours. It has a Unix shell, mail, its message boards (`bboard`) and chat (`com`), and games; more comes with a membership. `telnet` tells it the screen is 40 x 25, but most of its programs are written for 80 columns and look cramped. A password goes over telnet as plain text: use one you use nowhere else.
+
+
+## A WiFi SIXFOUR card (the UP9600 build)
+
+`make up9600` builds the disks for a WiFi SIXFOUR, a WiFi modem on the userport (`build/breadbin-up9600.d64`, `.d81`). There the serial line is always this card's, and Breadbin answers its calls: anyone who connects to the card's port (6400 unless you change it) gets `login:`.
+
+**Setting the card up, once.** It must be on your WiFi and at Breadbin's speed, 9600 baud. Do it with any C64 terminal program, or here with `screen /dev/ttyS0` if the card already runs at 9600: `AT$SSID=name`, `AT$PASS=password`, `ATC1`, `AT$SB=9600`, then `AT&W` to keep it all.
+
+**What happens then.** `init` runs `mgetty`, which sets the card up at each boot (echo, answers in words, RTS/CTS, no telnet handling of its own, no auto-answer), waits for `RING` and answers with `ATA`. The caller gets `login:`, only for accounts with a password (next section). When the session ends, `mgetty` hangs up and waits for the next call. When the caller goes, the card says `NO CARRIER` and the session's programs get SIGHUP. Nobody at the console can take the line during a call (`device busy`).
+
+`screen`, `fetch`, `lmb`, `ipaddr` and `serial` can use the line whenever there is no call. While one of them has it, calls aren't answered. About 10 seconds after it ends, `mgetty` sets the card up again.
+
+**When the card doesn't answer**, `mgetty` says so once on the console and keeps trying, every 5 seconds and later every 30. It never changes the speed by itself:
+
+- `mgetty: speed mismatch at 9600 baud`: garbage came back. Set the card to 9600, or Breadbin to the card's speed (`/etc/ttys`, or `stty -F /dev/ttyS0 1200`).
+- `mgetty: no reply at 9600 baud`: nothing came back. The card is off, not there, or at another speed.
+
+**`serial`** shows the line and the card, `ttyS0: up9600 9600 baud 192.168.1.42`, or one of the two messages above.
+
+- `serial speed 2400` sets both the card and Breadbin (the card takes 5 seconds). The card has no 600 baud: it says `ERROR`.
+- `serial save` makes the card keep its settings (`AT&W`). Put the same speed in `/etc/ttys`, or they won't match at the next boot.
+
+**`/etc/ttys`** is read at boot: the line, its speed, and `modem`, or `off` for no `mgetty`. Without the file it is 9600 and on.
+
+```
+ttyS0 9600 modem
+```
+
+**Calling out:** `telnet bbs.example.org 6400` (or `telnet -p` for PETSCII), which dials without quotes on this card. `fetch` and `lmb` dial by themselves, but the card has no TLS: `https://` addresses need a modem that does, or `lmb -p` and a [proxy](lmb.md#through-a-proxy).
+
+**In VICE:** start `python3 wifitcpser.py --profile sixfour -s 9600 --ssid HOME` and then `make run-up9600`. `--listen 6400` is its port for calls: `telnet 127.0.0.1 6400`.
+
+**Telnet callers.** When a call comes in, `mgetty` tells the caller's telnet client that Breadbin echoes and wants each key at once (`IAC WILL ECHO`, `IAC WILL SGA`), and the kernel drops what the client answers. So each key shows once, a password shows as `*`, and cursor up recalls a command. A caller whose program isn't a telnet client sees six odd characters before `login:`. This needs the card's `ATNET0`, which `mgetty` sets; `telnet` answers a host's options itself; to dial a telnet host by hand in `screen` instead, type `ATNET1` first (it lasts until `mgetty` sets the card up again).
+
+On a real card, a login from a remote telnet client has been tried (2026-12-16). The rest, the telnet handling above included, has been tested in VICE against wifitcpser only.
+
+## The Ultimate 64 disk (the U64 build)
+
+`make u64` builds the disks for an Ultimate 64 or an Ultimate-II+ (`build/breadbin-u64.d64`, `.d81`). On them `telnet`, `fetch`, `lmb` and `ipaddr` don't use a modem: they ask the Ultimate to open the TCP connection itself, through its command interface (UCI, `$DF1C`-`$DF1F`, the network target `$03`). The rest of the system is the same as on the standard disk.
+
+**Turning it on.** In the Ultimate's menu (F2), under *C64 and Cartridge Settings*, set *Command Interface* to *Enabled*, and reboot Breadbin. At boot it says `uci: enabled`, or `uci: disabled (command interface off)`; `fastfetch` shows `UCI: enabled` or `UCI: disabled` under the serial line. With it off, the four programs say so and stop (`telnet: UCI disabled: turn on the Ultimate's command interface`).
+
+**What changes:**
+
+- `telnet bbs.example.org 6400` (or `host:port`, or `@id` from the phonebook) connects at once: no dialing, no `CONNECT`, and CTRL-A k closes the connection. When the far end closes it, telnet says `Connection closed by foreign host.` Errors are the Ultimate's: `unknown host`, `connection refused`, `timed out`.
+- `fetch` and `lmb` read a page until the server closes the connection. A port of its own works (`lmb example.com:8080/page`).
+- No https: no Ultimate firmware does TLS. `fetch https://...` says `fetch: no https over UCI`; `lmb -p` and a [proxy](lmb.md#through-a-proxy) can still get https pages.
+- `ipaddr` asks only the Ultimate, never a modem.
+- One program at a time has the network: while `telnet` runs, `fetch` in another window says `UCI busy`. If that program is killed, the next one takes the interface back.
+- `screen /dev/ttyS0`, incoming calls and logins on the line are unchanged: they use the Ultimate's modem emulation on the ACIA, as on the standard disk.
+
+**Limits.** Outgoing connections only (no listening), one at a time. The interface answers one command at a time, so a slow DNS lookup or connect holds the program for up to 30 seconds. The parts above have been tested with a simulated Ultimate (`tools/test_uci.py`) and the boot in VICE, which has no command interface; not yet on a real Ultimate.
+
+## Logging in over a modem line
+
+`login` asks for a password on a modem line (`stty` says `line: modem`), whatever the account:
+
+- An account without a password, or a name that doesn't exist, is asked for one too and gets `login incorrect`. Set one on the C64 first: `passwd`, or as root `passwd user`.
+- A wrong password costs 2 seconds. After the third, `login` ends; on a UP9600 line it hangs up.
+
+The console, and a terminal on a cable, work as before: an account without a password just logs in. The stored check of a password is only 16 bits, so this keeps out visitors, not attackers: don't open the card's port to the internet.
+
+## The line's speed: stty
+
+The serial line starts at 9600 baud. `stty` shows and changes the speed of Breadbin's end; set the modem or terminal at the other end to the same speed yourself.
+
+- `stty -F /dev/ttyS0` prints `speed 9600 baud; line: modem` (or `terminal`, `ansi terminal`).
+- `stty -F /dev/ttyS0 1200` sets it: 300, 600, 1200, 2400, 4800 or 9600. What is still waiting goes out first, at the old speed. The setting is lost at a reboot.
+- `stty -F /dev/ttyS0 sane` puts the line back to cooked mode.
+- Without `-F` it is about the terminal `stty` runs on. The console has no speed: it prints `console`.
+- `device busy`: another program (`screen`) holds the line, or the other side didn't let Breadbin send for 10 seconds.
 
 ## A WiFi modem's address: ipaddr
 
-`ipaddr` prints the IP address of a WiFi modem on a modem line: it sends `ATI2`, the [Zimodem](https://github.com/bozimmerman/Zimodem) command for the current address, and prints the first line of the answer that is a dotted number (`192.168.1.42`). Other Zimodem-compatible modems answer the same way.
+`ipaddr` prints the IP address of a WiFi modem on a modem line: it sends `ATI2`, the [Zimodem](https://github.com/bozimmerman/Zimodem) command for the current address, and prints the first line of the answer that is a dotted number (`192.168.1.42`). Other Zimodem-compatible modems answer the same way. On the UP9600 build it sends `ATI`, a WiFi SIXFOUR's, and takes the first address in the answer. The modem in an Ultimate 64 or Ultimate-II has no command for it, so there `ipaddr` asks the Ultimate itself, through its command interface (`$DF1C`-`$DF1F`, command `$03 $05 <interface>`), and prints the address of the first network interface that has one. That works without a modem line, too. The command interface must be turned on in the Ultimate's settings; otherwise: `ipaddr: command interface is off`.
 
 - The modem must be in command mode: during a call `ATI2` would go to the far end. Hang up first (CTRL-A h in `screen`).
 - It puts the line in binary mode while it asks (`conmode` on its descriptor of `/dev/ttyS0`), so the modem's answer isn't echoed back to it, and waits about 4 seconds at most.
-- It fails (exit code 1) on a line that is not a modem line, when the modem has no network, when it answers `ERROR`, when it answers `OK` with no address and when nothing answers.
+- It fails (exit code 1) on a line that is not a modem line (except on an Ultimate, see above), when the modem has no network, when it answers `ERROR`, when it answers `OK` with no address and when nothing answers.
 - A Zimodem that isn't on a WiFi network answers `0.0.0.0`; `ipaddr` then prints `ipaddr: network is down`, as Unix does.
 - While `screen` is running the line is `screen`'s alone: `ipaddr` then fails with `ipaddr: /dev/ttyS0: device busy`.
 
@@ -175,7 +318,7 @@ and exit with status 1. They check `isatty`, which tells them which terminal the
 |---|---|
 | Enter (CR, LF or CR LF) | RETURN |
 | Backspace (DEL or BS) | DEL |
-| cursor keys (`ESC [ A`/`B`/`C`/`D`) | cursor up / down / right / left |
+| cursor keys (`ESC [ A`/`B`/`C`/`D`, or `ESC O` and the letter) | cursor up / down / right / left |
 | CTRL-C | interrupts this terminal's foreground job (SIGINT) |
 | CTRL-Z | stops it (SIGTSTP), except in raw mode, where it is an ordinary key, as on the console |
 | CTRL-D on an empty line | end of input |

@@ -206,6 +206,19 @@ class Boot(unittest.TestCase):
         self.assertIn("themes:", self.run_("theme nosuch"))
         self.run_("theme green")
         self.assertIn("Theme: green", self.run_("fastfetch"))
+        # names too long for the 19 columns beside the logo are cut
+        self.run_("cp /etc/passwd /tmp/pw")
+        self.run_("echo abcdefghijklmn::0:/ > /etc/passwd")
+        self.run_("echo abcdefghijklmn > /etc/theme")
+        out = self.run_("fastfetch")
+        self.run_("cp /tmp/pw /etc/passwd")
+        self.run_("theme green")
+        self.assertIn("abcdefghij@breadbin", out)
+        self.assertNotIn("abcdefghijk@", out)
+        self.assertRegex(out, r"Theme: abcdefghijkl\s")
+        lines = out.split("\n")
+        self.assertLessEqual(len(lines), 11)               # no row wraps
+        self.assertLessEqual(max(map(len, lines)), 39)
 
     def test_23_wildcards_and_jobs(self):
         self.assertEqual(self.run_("echo /home/user/*.bas"), "/home/user/hello.bas")

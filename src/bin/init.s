@@ -1,6 +1,8 @@
 ; init: first process. Shows /etc/motd, runs the shell, reaps orphans.
 ; With /etc/passwd and a serial card (/dev/ttyS0), it also runs a login on
-; the serial line, and starts it again when it exits.
+; the serial line, and starts it again when it exits. On the UP9600 build,
+; where the line is a WiFi modem's, it runs mgetty instead: that one waits
+; for a call and becomes the login.
 .include "../../include/breadbin.inc"
 .import print, eprint, perr, write_buf
 
@@ -72,7 +74,16 @@ start:
         bcs @spawn
         cmp ttypid
         bne @nt2
-        lda #0              ; the serial login ended: start another
+        lda mg_run
+        beq @again
+        lda mg_argv+3       ; the first mgetty only reads /etc/ttys: exit code
+        beq @again          ; 2: the line is off (ttypid stays: no other is
+        cpx #2              ; started)
+        beq @wait
+        lda #0              ; the next ones wait for calls
+        sta mg_argv+2
+        sta mg_argv+3
+@again: lda #0              ; the serial login ended: start another
         sta ttypid
         beq @wait
 @nt2:   cmp shpid
@@ -81,8 +92,12 @@ start:
 
 ; tty_up: a login on /dev/ttyS0, if there is none running. Only with
 ; /etc/passwd: the serial line never gets a shell without a password.
-tty_up: bit tty_on          ; bit 6: a modem is on the line (tty.s): no login
-        bvs @r
+tty_up: lda tty_on          ; bit 6: a modem is on the line (tty.s): no login
+        and #$50            ; bit 4: but mgetty, if it is a UP9600 line's
+        cmp #$40
+        beq @r
+        and #$10
+        sta mg_run
         lda ttypid
         bne @r
         lda have_pw
@@ -108,7 +123,17 @@ tty_up: bit tty_on          ; bit 6: a modem is on the line (tty.s): no login
         sta r1
         lda #>login_argv
         sta r1+1
-        lda #0
+        lda mg_run
+        beq @sp
+        lda #<mg_path
+        sta r0
+        lda #>mg_path
+        sta r0+1
+        lda #<mg_argv
+        sta r1
+        lda #>mg_argv
+        sta r1+1
+@sp:    lda #0
         sta r2
         lda ttyfd
         sta r2+1            ; stderr too (SP_ERR)
@@ -154,10 +179,14 @@ motd:   lda #<motd_path
 .segment "DATA"
 sh_ptr:    .word sh_path
 sh_av:     .word sh_argv
+mg_argv:   .word mg_arg0, mg_boot, 0
 .segment "RODATA"
 theme_path: .byte "/bin/theme", 0
 theme_arg0: .byte "theme", 0
 theme_argv: .word theme_arg0, 0
+mg_path:    .byte "/bin/mgetty", 0
+mg_arg0:    .byte "mgetty", 0
+mg_boot:    .byte "boot", 0
 login_path: .byte "/bin/login", 0
 login_arg0: .byte "login", 0
 login_argv: .word login_arg0, 0
@@ -169,6 +198,7 @@ motd_path: .byte "/etc/motd", 0
 tty_path:  .byte "/dev/ttyS0", 0
 
 .segment "BSS"
+mg_run: .res 1          ; the serial login is an mgetty
 shpid: .res 1
 ttypid: .res 1
 ttyfd: .res 1

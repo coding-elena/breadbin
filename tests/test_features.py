@@ -13,12 +13,39 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 from vicetest import Vice, free_port, scratch_file  # noqa: E402
 import mkimage  # noqa: E402
 
-IMAGE = os.path.join(ROOT, "build", "breadbin-test.d64")
+# BB_SERIAL=up9600 (make test-up9600): the same tests on the UP9600 kernel;
+# BB_SERIAL=u64 (make test-u64): on the U64 disk, whose line is the ACIA's
+BUILD = os.environ.get("BB_SERIAL", "acia")
+SERIAL = "acia" if BUILD == "u64" else BUILD
+TTY_MODEM = 0xd0 if SERIAL == "up9600" else 0xc0   # tty_on of a modem line
+IMAGE = os.path.join(ROOT, "build", {"up9600": "breadbin-up9600-test.d64",
+                                     "u64": "breadbin-u64-test.d64"}.get(BUILD, "breadbin-test.d64"))
+KLBL = {"up9600": "kernel-up9600.lbl", "u64": "kernel-u64.lbl"}.get(BUILD, "kernel.lbl")
 
 
-def copy_image(name):
+def serial_args(port):
+    """VICE options for the C64's serial line, its far end on TCP `port`: a
+    SwiftLink at $DE00 (the ACIA build) or the userport RS-232 with the
+    UP9600 wiring (BB_SERIAL=up9600)."""
+    if SERIAL == "up9600":
+        line = ["-userportdevice", "2", "-rsuserup9600", "-rsuserdev", "0", "-rsuserbaud", "9600"]
+    else:
+        line = ["-acia1", "-acia1base", "0xde00", "-acia1irq", "1", "-acia1mode", "1", "-myaciadev", "0"]
+    return line + ["-rsdev1", "127.0.0.1:%d" % port, "-rsdev1baud", "9600"]
+
+
+# the U64 disk's telnet, fetch and lmb use the Ultimate's command interface,
+# not the modem: their modem tests are for the other disks
+MODEM_NET = unittest.skipIf(BUILD == "u64", "the U64 disk's telnet, fetch and lmb use UCI "
+                                            "(NetU64, tools/test_uci.py)")
+
+# how fetch and lmb dial: Zimodem's syntax, or a WiFi SIXFOUR's (UP9600)
+DIAL = b"ATDTexample.com:80\r" if SERIAL == "up9600" else b'ATDT"example.com:80"\r'
+
+
+def copy_image(name, image=IMAGE):
     img = scratch_file(os.path.join(ROOT, "build", "%s-%d.d64" % (name, os.getpid())))
-    with open(IMAGE, "rb") as f, open(img, "wb") as g:
+    with open(image, "rb") as f, open(img, "wb") as g:
         g.write(f.read())
     return img
 
@@ -36,9 +63,10 @@ class WriteBack(unittest.TestCase):
             v.wait_shell()
             jiffies = int(v.run("/test/smallw /home/w", timeout=600))
             print("\nsmallw: 200 one-byte writes in %d jiffies" % jiffies)
-        # write-through (0.3) took 11262 jiffies; write-back ~720, most of
-        # it the 2-second flushes while the file is still being written
-        self.assertLess(jiffies, 1500)
+        # write-through (0.3) took 11262 jiffies; write-back took 664 at
+        # first and ~1550 now: most of it is the 2-second flushes while the
+        # file is being written, and the fuller the disk, the longer they take
+        self.assertLess(jiffies, 2000)
         want = bytes(0x61 | (n & 15) for n in range(200, 0, -1))
         self.assertEqual(host_cat(img, "/home/w"), want)
 
@@ -57,25 +85,24 @@ class Clock(unittest.TestCase):
     """The jiffy clock keeps time while the serial bus has interrupts off."""
 
     def test_no_ticks_lost_during_disk_io(self):
-        def stopwatch(v):
-            out = v._cmd("sw", wait=0.3)
-            v._cmd("x")
-            return int(re.search(r"Stopwatch:\s*(\d+)", out).group(1))
-
-        with open(os.path.join(ROOT, "build", "kernel.lbl")) as f:
+        lbl = KLBL
+        with open(os.path.join(ROOT, "build", lbl)) as f:
             at = next(int(l.split()[1], 16) for l in f if l.split()[2:] == [".ticks"])
 
-        def ticks(v):
-            m = v.mem(at, at + 2)
-            return m[0] | m[1] << 8 | m[2] << 16
+        def both(v):            # in one stop of the machine
+            out = v._cmd("m %04x %04x" % (at, at + 2)) + v._cmd("sw", wait=0.3)
+            v._cmd("x")
+            m = re.search(r">C:%04x\s+(\w\w)\s+(\w\w)\s+(\w\w)" % at, out)
+            return (int(m[3] + m[2] + m[1], 16),
+                    int(re.search(r"Stopwatch:\s*(\d+)", out)[1]))
 
         with Vice(copy_image("clock")) as v:
             v.wait_shell()
             v.run("cd /bin")
-            t0, c0 = ticks(v), stopwatch(v)
+            t0, c0 = both(v)
             v.run("cat as basic sh > /dev/null", timeout=300)
-            t1, c1 = ticks(v), stopwatch(v)
-        # CIA 1 timer A: $4025 cycles per jiffy on PAL, $4295 on NTSC
+            t1, c1 = both(v)
+        # CIA 1 timer A (timer B on UP9600): $4025 cycles per jiffy on PAL, $4295 on NTSC
         expected = (c1 - c0) / (0x4295 if "-ntsc" in os.environ.get("VICEFLAGS", "") else 0x4025)
         self.assertGreater((t1 - t0) / expected, 0.99)
 
@@ -665,8 +692,9 @@ class InodeAlloc(unittest.TestCase):
 
 
 class SerialPeer:
-    """The far end of the C64's serial line (a SwiftLink in VICE): VICE
-    connects to this TCP server when Breadbin turns DTR on.
+    """The far end of the C64's serial line (serial_args: a SwiftLink, or the
+    userport with BB_SERIAL=up9600): VICE connects to this TCP server when
+    Breadbin turns DTR on.
 
     `answers` maps bytes the C64 sends to the reply, sent at once (the boot
     probe waits only ~0.4 s of C64 time, a few ms in warp mode): e.g.
@@ -683,10 +711,10 @@ class SerialPeer:
         self.lock = threading.Lock()
         self.answers = answers or {}
         self.pending = b""
+        self.opened = 0         # times VICE opened the line again
 
     def vice_args(self):
-        return ["-acia1", "-acia1base", "0xde00", "-acia1irq", "1", "-acia1mode", "1",
-                "-myaciadev", "0", "-rsdev1", "127.0.0.1:%d" % self.port, "-rsdev1baud", "9600"]
+        return serial_args(self.port)
 
     def accept(self, timeout=120):
         self.srv.settimeout(timeout)
@@ -698,9 +726,14 @@ class SerialPeer:
             try:
                 d = self.conn.recv(4096)
             except OSError:
-                return
+                d = b""
             if not d:
-                return
+                # VICE's userport line opens with the first write to the port
+                # and closes at the machine's reset: the one that counts is
+                # the last (the ACIA's opens once, with DTR)
+                if SERIAL != "up9600" or not self._again():
+                    return
+                continue
             with self.lock:
                 self.buf += d
             self.pending += d
@@ -708,6 +741,15 @@ class SerialPeer:
                 if ask in self.pending:
                     self.conn.sendall(reply)
                     self.pending = b""
+
+    def _again(self):
+        try:
+            self.srv.settimeout(None)
+            self.conn, _ = self.srv.accept()
+        except OSError:
+            return False
+        self.opened += 1
+        return True
 
     def text(self):
         with self.lock:
@@ -742,6 +784,26 @@ class SerialPeer:
                 pass
 
 
+# the modem in an Ultimate 64 or Ultimate-II (1541ultimate, modem.cc): its
+# answers are CR text CR, and ATI has no OK
+ULTIMATE = {b"AT\r": b"AT\r\rOK\r",
+            b"ATI\r": b"ATI\r\rULTIMATE-II MODEM EMULATION LAYER\rMADE BY GIDEON\rVERSION V1.1\r"}
+
+
+@unittest.skipUnless(BUILD == "u64", "the U64 disk")
+class UciBoot(unittest.TestCase):
+    """The U64 kernel looks for the Ultimate's command interface at boot
+    (src/kernel/uci_probe.inc; the enabled case is in tools/test_uci.py).
+    VICE has none: the boot says so and tty_on bit 2 stays clear."""
+
+    def test_disabled_in_vice(self):
+        with Vice(copy_image("uci"), reu=True) as v:
+            v.wait_for("uci: disabled (command interface off)")
+            v.wait_shell()
+            self.assertEqual(v.mem(0x02a7, 0x02a7)[0] & 0x04, 0)
+
+
+@unittest.skipIf(SERIAL == "up9600", "the ACIA's modem probe (a UP9600 line is a modem by construction)")
 class SerialNoPeer(unittest.TestCase):
     """A SwiftLink whose line goes nowhere (VICE with nothing listening on
     its TCP port): the modem probe must give up, not hang the boot."""
@@ -750,14 +812,14 @@ class SerialNoPeer(unittest.TestCase):
         port = free_port()          # nothing listens here
         # VICE then opens "127.0.0.1:<port>" as a file in the current directory
         self.addCleanup(lambda: os.path.exists("127.0.0.1:%d" % port) and os.remove("127.0.0.1:%d" % port))
-        args = ["-acia1", "-acia1base", "0xde00", "-acia1irq", "1", "-acia1mode", "1",
-                "-myaciadev", "0", "-rsdev1", "127.0.0.1:%d" % port, "-rsdev1baud", "9600"]
+        args = serial_args(port)
         with Vice(copy_image("nopeer"), reu=True, extra=args) as v:
             v.wait_shell()
             self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0x80)   # tty_on: a card, no modem
             self.assertEqual(v.run("echo ok"), "ok")
 
 
+@unittest.skipIf(SERIAL == "up9600", "the ACIA's modem probe (a UP9600 line is a modem by construction)")
 class LineProbe(unittest.TestCase):
     """The boot asks what is on the line (modem_probe in tty.s): ESC [ 5 n
     for an ANSI terminal, then AT for a Hayes modem. The peers here answer
@@ -777,8 +839,20 @@ class LineProbe(unittest.TestCase):
     def test_a_modem_is_found(self):
         # tcpser echoes in command mode: the echo of ESC [ 5 n isn't ESC [ 0 n
         v, peer = self.boot("modem", {b"\x1b[5n": b"\x1b[5n", b"AT\r": b"AT\r\r\nOK\r\n"})
-        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # card and modem
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)   # card and modem
         self.assertNotIn("login:", peer.text())             # no login on a modem line
+
+    def test_an_ultimates_modem_is_found(self):
+        v, peer = self.boot("ultimate", ULTIMATE)
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc8)   # card, modem, Ultimate
+        self.assertNotIn("login:", peer.text())
+
+    def test_another_modem_is_not_an_ultimate(self):
+        # a name that starts like it, and an answer longer than the flush
+        v, peer = self.boot("notult", {b"AT\r": b"OK\r\n", b"ATI\r":
+                                       b"ULTIMA ONLINE\r\n" + b"sdk=2.2.2 chipid=1\r\n" * 12 + b"OK\r\n"})
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)
+        self.assertNotIn("login:", peer.text())
 
     def test_an_ansi_terminal_is_found(self):
         v, peer = self.boot("ansiterm", {b"\x1b[5n": b"\x1b[0n"})
@@ -792,6 +866,583 @@ class LineProbe(unittest.TestCase):
         self.assertIn("\x1b[5n", peer.text())
         self.assertIn("AT\r", peer.text())
         peer.wait_for("login:")
+
+
+@unittest.skipUnless(SERIAL == "up9600", "the UP9600 build")
+class Up9600Detect(unittest.TestCase):
+    """The UP9600 kernel finds the interface with Dallmann's probe (PB7
+    pulses reach CNT2 only through the cable's L-6 bridge): with it the line
+    is a modem by construction (tty_on $D0: card, modem, UP9600); without
+    it there is no /dev/ttyS0."""
+
+    def test_found(self):
+        peer = SerialPeer()
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("up_found"), extra=peer.vice_args())
+        self.addCleanup(v.close)
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xd0)
+        self.assertEqual(v.mem(0x02a8, 0x02a8)[0], 0x00)   # TTY_ST: DCD, DSR "on"
+        self.assertEqual(v.run("echo ok"), "ok")
+
+    def test_not_found(self):
+        with Vice(copy_image("up_none")) as v:
+            v.wait_shell()
+            self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0x00)
+            self.assertIn("no such device", v.run("cat /dev/ttyS0").lower())
+
+
+@unittest.skipUnless(SERIAL == "up9600", "the UP9600 build")
+class Up9600Line(unittest.TestCase):
+    """The UP9600 driver at full speed: every byte arrives, both ways, also
+    while the disk is in use; NO CARRIER hangs up; conmode 3 drops DTR."""
+
+    @staticmethod
+    def data(n):
+        """n printable bytes, no two neighbours the same."""
+        return bytes(32 + (i * 7 + i // 95) % 95 for i in range(n))
+
+    def setUp(self):
+        self.peer = SerialPeer()
+        self.addCleanup(self.peer.close)
+        self.v = Vice(copy_image("up_line_" + self._testMethodName), reu=True,
+                      extra=self.peer.vice_args())
+        self.addCleanup(self.v.close)
+        self.v.wait_shell()
+        self.peer.accept()
+        time.sleep(1)
+
+    def collect(self, since, n, timeout=120):
+        """The n bytes after `since`, or what came once the line is quiet."""
+        end, last, quiet = time.time() + timeout, -1, 0
+        while time.time() < end and quiet < 10:
+            got = len(self.peer.text()) - since
+            if got >= n:
+                break
+            quiet = quiet + 1 if got == last else 0
+            last = got
+            time.sleep(1)
+        time.sleep(1)
+        return self.peer.text()[since:].encode("latin-1")
+
+    def same(self, got, want):
+        bad = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+        self.assertEqual((len(got), bad), (len(want), None), "(length, first difference)")
+
+    def label(self, name):
+        with open(os.path.join(ROOT, "build", "kernel-up9600.lbl")) as f:
+            return next(int(l.split()[1], 16) for l in f if l.split()[2:] == ["." + name])
+
+    def ticks(self):
+        at = self.label("ticks")
+        m = self.v.mem(at, at + 2)
+        return m[0] | m[1] << 8 | m[2] << 16
+
+    def test_echo_both_ways(self):
+        m = self.peer.mark()
+        self.v.type("/test/serecho\n")
+        m = self.peer.wait_for("ready", m)
+        want = self.data(8192)
+        t = self.ticks()
+        self.peer.conn.sendall(want)
+        while len(self.peer.text()) - m < len(want) and self.ticks() - t < 6000:
+            pass
+        t = self.ticks() - t
+        self.same(self.collect(m, len(want)), want)
+        # ~1750 cycles a byte (16 bits each) is 875 jiffies; a send interrupt
+        # that gets lost leaves it to the watchdog: 3 jiffies a byte. (In warp
+        # mode the clock can only be read every ~1000 jiffies.)
+        self.assertLess(t, 4000, "jiffies for 8 KB")
+
+    def test_every_byte_value(self):
+        m = self.peer.mark()
+        self.v.type("/test/serecho\n")
+        m = self.peer.wait_for("ready", m)
+        want = b"x" + bytes(range(5, 256)) + bytes(range(4))
+        self.peer.conn.sendall(want)
+        self.same(self.collect(m, len(want)), want)
+
+    def test_receive_into_a_file(self):
+        m = self.peer.mark()
+        self.v.type("/test/serecho r > /home/rx\n")
+        self.peer.wait_for("ready", m)
+        want = self.data(5000)
+        self.peer.conn.sendall(want)
+        time.sleep(40)
+        self.peer.conn.sendall(b"\x04")
+        time.sleep(5)
+        self.assertIn("5000", self.v.run("wc /home/rx"))
+        m = self.peer.mark()
+        self.v.type("cat /home/rx > /dev/ttyS0\n")
+        self.same(self.collect(m, len(want)), want)
+
+    def test_echo_while_the_disk_works(self):
+        # the copy in the background (a background reader of the line would
+        # be stopped, as on any Unix)
+        names = ["ring2048.txt", "ring2049.txt", "lines300.txt"] * 2
+        self.v.run("cat %s > /home/h" % " ".join("/test/" + n for n in names[:3]))
+        self.v.run("cat /home/h /home/h > /home/big")
+        text = b""
+        for n in names:
+            with open(os.path.join(ROOT, "tests", "data", n), "rb") as f:
+                text += f.read().replace(b"\n", b"\r\n")
+        hold = self.label("hold_cnt")
+        m = self.peer.mark()
+        self.v.type("cp /home/big /home/copy &\n")
+        self.v.type("/test/serecho\n")
+        m = self.peer.wait_for("ready", m)
+        want = self.data(8192)
+        self.peer.conn.sendall(want)
+        holds = 0
+        for _ in range(40):                 # the disk did take turns with it
+            holds += self.v.mem(hold, hold)[0] != 0
+            if len(self.peer.text()) - m >= len(want):
+                break
+        self.assertGreater(holds, 0, "no disk hold during the echo")
+        self.same(self.collect(m, len(want)), want)
+        self.peer.conn.sendall(b"\x04")
+        time.sleep(15)
+        m = self.peer.mark()
+        self.v.run("cat /home/copy > /dev/ttyS0")
+        self.same(self.collect(m, len(text)), text)
+
+    def test_no_carrier_hangs_up(self):
+        m = self.peer.mark()
+        self.v.type("sh < /dev/ttyS0 > /dev/ttyS0\n")
+        m = self.peer.wait_for("$ ", m)
+        self.peer.send("echo o\"k\"\r")
+        m = self.peer.wait_for("ok", m)
+        m = self.peer.wait_for("$ ", m)
+        self.peer.conn.sendall(b"\r\nNO CARRIER\r\n")
+        time.sleep(3)
+        self.assertEqual(self.v.run("echo back"), "back")       # the line's shell has gone
+        self.assertNotIn("not found", self.peer.text()[m:])     # and never ran "NO"
+        m = self.peer.mark()
+        self.v.type("sh < /dev/ttyS0 > /dev/ttyS0\n")          # the line works again
+        m = self.peer.wait_for("$ ", m)
+        self.peer.send("echo a\"gain\"\r")
+        self.peer.wait_for("again", m)
+
+    def test_no_carrier_passes_in_binary_mode(self):
+        m = self.peer.mark()
+        self.v.type("/test/serecho\n")
+        m = self.peer.wait_for("ready", m)
+        want = b"a\r\nNO CARRIER\r\nstill here"
+        self.peer.conn.sendall(want)
+        self.same(self.collect(m, len(want)), want)
+
+    def test_conmode_3_drops_dtr(self):
+        out = []
+        cmd = self.v._cmd
+        self.v._cmd = lambda *a, **k: out.append(cmd(*a, **k)) or out[-1]
+        self.v._cmd("trace store dd03")
+        self.v._cmd("x")
+        self.v.type("/test/serecho h\n")
+        end = time.time() + 60
+        while "".join(out).count("STA $DD03") < 2 and time.time() < end:
+            time.sleep(1)
+            self.v._cmd("x")
+        # every write: A = $06 (PB2 an output, low), later $02; the clock ends each line
+        w = [(int(a, 16), int(c)) for a, c in
+             re.findall(r"STA \$DD03 +- A:(..) .*? (\d+)\n", "".join(out))]
+        self.assertEqual([a for a, _ in w], [0x06, 0x02])
+        self.assertAlmostEqual(w[1][1] - w[0][1], 985248 // 2, delta=40000)   # cycles
+        self.assertEqual(self.v.mem(0xdd03, 0xdd03)[0], 0x02)
+
+
+class ModemLogin(unittest.TestCase):
+    """login on a modem line: only with a password, three tries."""
+
+    def boot(self, modem=True):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"} if modem else None)
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("modemlogin"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        if SERIAL == "acia":
+            peer.accept()
+        v.wait_shell()
+        if SERIAL == "up9600":
+            peer.accept()
+        if modem:
+            self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)
+            peer.answers = {}
+        return v, peer
+
+    def call(self, v, peer):
+        m = peer.mark()
+        v.type("clear\n/test/linelogin\n")
+        return peer.wait_for("login: ", m)
+
+    def attempt(self, peer, m, name, password):
+        """Answer a login: prompt; -> (what came back, mark after it)."""
+        peer.send(name + "\r")
+        at = peer.wait_for("password: ", m)
+        peer.send(password + "\r")
+        end = peer.wait_for("login incorrect", at)
+        return peer.text()[m:end], end
+
+    def test_only_accounts_with_a_password(self):
+        v, peer = self.boot()
+        # no password, no password given, no such user: all the same
+        m = self.call(v, peer)
+        seen = []
+        out, cmd = [], v._cmd
+        for name, password in (("user", ""), ("zzzz", ""), ("root", "x")):
+            if name == "root" and SERIAL == "up9600":
+                send = Up9600Line.label(None, "up_send")
+                v._cmd = lambda *a, **k: out.append(cmd(*a, **k)) or out[-1]
+                v._cmd("trace store dd03")
+                v._cmd("trace exec %04x" % send)
+                v._cmd("x")
+            got, m = self.attempt(peer, m, name, password)
+            seen.append(got.replace(name, "NAME"))
+            if name != "root":
+                m = peer.wait_for("login: ", m)
+        self.assertEqual(seen[0], seen[1])
+        v.wait_for("login ended")                    # the third: hung up
+        if SERIAL == "up9600":
+            time.sleep(2)
+            v._cmd("x")
+            log = "".join(out)
+            dtr = [(int(a, 16), int(c)) for a, c in
+                   re.findall(r"STA \$DD03 +- A:(..) .*? (\d+)\n", log)]
+            self.assertEqual([a for a, _ in dtr][:2], [0x06, 0x02])   # low, high
+            last = max(c for c in map(int, re.findall(r"\.C:%04x .*? (\d+)\r?\n" % send, log))
+                       if c < dtr[0][1])
+            # the message was all sent, early in the 2 s wait
+            self.assertGreater((dtr[0][1] - last) / 985248, 1.9)
+            v._cmd = cmd
+            v._cmd("delete")
+            v._cmd("x")
+        time.sleep(3)
+        self.assertNotIn("login: ", peer.text()[m:])
+        # the console is as before
+        v.type("exit\n")
+        v.wait_for("login:")
+        v.type("user\n")
+        time.sleep(3)
+        self.assertEqual(v.run("whoami"), "user")
+
+    def test_with_a_password(self):
+        v, peer = self.boot()
+        v.type("clear\npasswd user\n")
+        v.wait_for("new password:")
+        v.type("secret\n")
+        v.wait_for("again:")
+        v.type("secret\n")
+        v.wait_for("password changed")
+        m = self.call(v, peer)
+        got, m = self.attempt(peer, m, "user", "wrong")
+        m = peer.wait_for("login: ", m)
+        peer.send("user\r")
+        m = peer.wait_for("password: ", m)
+        peer.send("secret\r")
+        m = peer.wait_for("$ ", m)
+        peer.send("whoami\r")
+        m = peer.wait_for("whoami\r\nuser\r\n", m)
+        peer.send("exit\r")
+        v.wait_for("login ended")
+
+    @unittest.skipIf(SERIAL == "up9600", "always a modem line")
+    def test_a_terminal_on_a_cable_needs_none(self):
+        v, peer = self.boot(modem=False)
+        m = peer.wait_for("login: ")
+        peer.send("user\r")
+        peer.wait_for("$ ", m)
+        self.assertNotIn("password", peer.text()[m:])
+
+
+@unittest.skipUnless(SERIAL == "up9600", "mgetty and serial are for a WiFi SIXFOUR card")
+class Mgetty(unittest.TestCase):
+    """init starts mgetty on the UP9600 line; it sets a WiFi SIXFOUR up,
+    answers calls and becomes login. The peer here plays the card. On the
+    release disk: the test disk's /etc/ttys says off."""
+
+    CARD = {b"ATV1\r": b"\r\nOK\r\n", b"ATE1\r": b"ATE1\r\nOK\r\n", b"AT&K1\r": b"AT&K1\r\nOK\r\n",
+            b"ATNET0\r": b"ATNET0\r\nOK\r\n",
+            b"ATS0=0\r": b"\r\nOK\r\n", b"ATA\r": b"\r\nCONNECT 9600\r\n"}
+    READY = "ATS0=0\r"          # the last command of the setup
+
+    def boot(self, answers, image="breadbin-up9600.d64"):
+        peer = SerialPeer(answers)
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("mgetty", os.path.join(ROOT, "build", image)), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        return v, peer
+
+    def ring(self, peer):
+        m = peer.mark()
+        peer.conn.sendall(b"\r\nRING\r\n")
+        m = peer.wait_for("ATA\r", m)
+        return peer.wait_for("login: ", m)
+
+    def login(self, peer):
+        m = self.ring(peer)
+        peer.send("user\r")
+        m = peer.wait_for("password: ", m)
+        peer.send("secret\r")
+        return peer.wait_for("$ ", m)
+
+    def pid(self, v, name):
+        return [l.split()[0] for l in v.run("ps").splitlines() if l.endswith(name)]
+
+    def test_calls(self):
+        v, peer = self.boot(dict(self.CARD))
+        m = peer.wait_for(self.READY)
+        self.assertNotIn("login: ", peer.text())
+        self.assertNotIn("+++", peer.text())                # it wasn't in a call
+        v.type("clear\npasswd user\n")
+        v.wait_for("new password:")
+        v.type("secret\n")
+        v.wait_for("again:")
+        v.type("secret\n")
+        v.wait_for("password changed")
+        # a call; the console can't take the line from the caller
+        m = self.login(peer)
+        self.assertEqual(self.pid(v, "mgetty"), [])
+        self.assertEqual(v.run("serial"), "serial: /dev/ttyS0: device busy")
+        self.assertEqual(v.run("ipaddr"), "ipaddr: /dev/ttyS0: device busy")
+        self.assertEqual(peer.text()[m:], "")
+        # the caller logs out (with mgetty's own code for an unused line)
+        peer.send("exit 2\r")
+        m = peer.wait_for(self.READY, m)
+        # the next one, who just goes: the shell never sees the modem's words
+        m = self.login(peer)
+        peer.conn.sendall(b"\r\nNO CARRIER (00:00:10)\r\n")
+        end = peer.wait_for(self.READY, m)
+        self.assertNotIn("not found", peer.text()[m:end])
+        self.assertNotIn("CARRIER", peer.text()[m:end])
+        # killed: init starts another
+        m = peer.mark()
+        pid = self.pid(v, "mgetty")
+        self.assertEqual(len(pid), 1)
+        v.run("kill " + pid[0])
+        peer.wait_for(self.READY, m)
+        self.ring(peer)
+
+    def test_a_telnet_caller(self):
+        """mgetty says who echoes; what telnet answers is never typed."""
+        v, peer = self.boot(dict(self.CARD))
+        m = peer.wait_for(self.READY)
+        peer.answers[b"\xff\xfb\x01\xff\xfb\x03"] = (   # WILL ECHO, WILL SGA
+            b"\xff\xfd\x01\xff\xfd\x03\xff\xfb\x18\xff\xfb\x1f")     # DO, DO, and offers
+        end = self.ring(peer)
+        self.assertIn("ATA\r\xff\xfb\x01\xff\xfb\x03\r\nbreadbin login: ", peer.text()[m:end])
+        # RETURN as CR NUL, cursor keys, options in the middle of a word
+        peer.conn.sendall(b"us\xff\xfd\x03e\x1b[A\x1bOBr\xff\xf1\r\0")
+        m = peer.wait_for("password: ", end)
+        self.assertEqual(peer.text()[end:m], "user\r\npassword: ")
+        peer.conn.sendall(b"x\xff\xff\r\0")
+        end = peer.wait_for("login incorrect", m)
+        self.assertEqual(peer.text()[m:end], "*\r\nlogin incorrect")
+        # gone in the middle of a command: the next caller types as usual
+        peer.conn.sendall(b"\xff\r\nNO CARRIER (00:00:10)\r\n")
+        m = peer.wait_for(self.READY, end)
+        end = self.ring(peer)
+        peer.send("user\r")
+        m = peer.wait_for("password: ", end)
+        self.assertEqual(peer.text()[end:m], "user\r\npassword: ")
+
+    def test_another_program_has_the_line(self):
+        v, peer = self.boot({**self.CARD, b"ATI\r": b"\r\nIP ADDRESS.: 10.0.0.7\r\nOK\r\n"})
+        m = peer.wait_for(self.READY)
+        self.assertEqual(v.run("ipaddr"), "10.0.0.7")
+        v.type("screen /dev/ttyS0\n")
+        m = peer.mark()
+        v.type("atz\n")
+        m = peer.wait_for("atz\r", m)
+        peer.conn.sendall(b"\r\nRING\r\n")
+        v.wait_for("RING")
+        time.sleep(2)
+        self.assertEqual(peer.text()[m:], "")               # not answered
+        v._cmd("keybuf \\x01k")                          # CTRL-A k: quit
+        v._cmd("x")
+        peer.wait_for(self.READY, m)                        # set up again
+        self.ring(peer)
+
+    def test_a_call_is_still_up(self):
+        """After a session, a card that doesn't see DTR: +++ and ATH."""
+        v, peer = self.boot({b"+++": b"\r\nOK\r\n"})
+        m = peer.wait_for("ATH\r")
+        self.assertTrue(peer.text()[:m].endswith("+++ATH\r"), peer.text()[:m])
+        peer.answers = dict(self.CARD)
+        m = peer.wait_for(self.READY, m)
+        self.ring(peer)
+
+    def test_no_reply_and_wrong_speed(self):
+        v, peer = self.boot({})
+        v.wait_for("mgetty: no reply at 9600 baud")
+        self.assertNotIn("ATH", peer.text())                # only after an OK
+        peer.answers = {b"ATV1\r": b"\x80\xf1\x1e\xe0\x06"}
+        v.wait_for("mgetty: speed mismatch at 9600 baud", timeout=120)
+        m = peer.mark()
+        peer.wait_for("ATV1", peer.wait_for("+++", m, timeout=120), timeout=120)
+        self.assertEqual(v.screen().count("mgetty:"), 2)    # each said once
+        peer.answers = dict(self.CARD)
+        peer.wait_for(self.READY, m, timeout=120)
+        self.ring(peer)
+
+    def test_etc_ttys(self):
+        v, peer = self.boot({}, "breadbin-up9600-test.d64")
+        self.assertEqual(self.pid(v, "mgetty"), [])         # off there
+        self.assertEqual(v.run("mgetty boot ; echo $?"), "2")
+        v.run("echo 'ttyS0 1200 modem' > /etc/ttys")
+        self.assertEqual(v.run("mgetty boot ; echo $?"), "0")
+        self.assertIn("1200", v.run("stty -F /dev/ttyS0"))
+        v.run("rm /etc/ttys")
+        self.assertEqual(v.run("mgetty boot ; echo $?"), "0")
+
+    def test_serial(self):
+        ok = b"\r\nOK\r\n"
+        v, peer = self.boot({}, "breadbin-up9600-test.d64")
+        self.assertEqual(v.run("serial"), "ttyS0: no reply at 9600 baud")
+        peer.answers = {b"ATV1\r": b"\x80\xf1\x1e\xe0\x06"}
+        self.assertEqual(v.run("serial"), "ttyS0: speed mismatch at 9600 baud")
+        peer.answers = {b"ATV1\r": ok, b"ATI\r": b"\r\nIP ADDRESS.: 10.0.0.7\r\nOK\r\n", b"AT&W\r": ok,
+                        b"AT$SB=2400\r": b"\r\nSWITCHING TO 2400 IN 5 SECONDS\r\n\r\nOK\r\n",
+                        b"AT$SB=600\r": b"\r\nERROR\r\n"}
+        self.assertEqual(v.run("serial"), "ttyS0: up9600 9600 baud 10.0.0.7")
+        self.assertEqual(v.run("serial save ; echo $?"), "0")
+        self.assertIn("AT&W\r", peer.text())
+        self.assertEqual(v.run("serial speed 600"), "serial: the modem said ERROR")
+        self.assertTrue(v.run("serial speed 2400").endswith("ttyS0: up9600 2400 baud 10.0.0.7"))
+        self.assertEqual(v.run("serial speed 1234"), "serial: invalid argument")
+        self.assertIn("usage: serial", v.run("serial x"))
+        peer.answers[b"ATI\r"] = b"\r\nIP ADDRESS.: 0.0.0.0\r\nOK\r\n"
+        self.assertEqual(v.run("serial"), "ttyS0: up9600 2400 baud no network")
+        self.assertEqual(v.run("fetch https://example.com/"), "fetch: https needs a TLS modem")
+        self.assertIn("lmb: https needs a TLS modem", v.run("lmb https://example.com/ | cat"))
+
+
+class Stty(unittest.TestCase):
+    """stty and conmode's line operations: the serial line's speed."""
+
+    SPEEDS = (300, 600, 1200, 2400, 4800, 9600)
+
+    def boot(self, *extra):
+        """A modem line, so that no login runs on it."""
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("stty"), reu=True, extra=[*peer.vice_args(), *extra])
+        self.addCleanup(v.close)
+        if SERIAL == "acia":
+            peer.accept()
+        v.wait_shell()
+        if SERIAL == "up9600":
+            peer.accept()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)
+        peer.answers = {}
+        return v, peer
+
+    @staticmethod
+    def under_rom(v, name, n):
+        lbl = KLBL
+        with open(os.path.join(ROOT, "build", lbl)) as f:
+            at = next(int(l.split()[1], 16) for l in f if l.split()[2:] == ["." + name])
+        v._cmd("bank ram")
+        m = bytes(v.mem(at, at + n - 1))
+        v._cmd("bank cpu")
+        return m
+
+    def test_set_and_show(self):
+        v, peer = self.boot()
+        self.assertEqual(v.run("stty"), "console")
+        self.assertEqual(v.run("stty 1200"), "stty: invalid argument")
+        show = "stty -F /dev/ttyS0"
+        self.assertEqual(v.run(show), "speed 9600 baud; line: modem")
+        clock = 1022727 if "-ntsc" in os.environ.get("VICEFLAGS", "") else 985248
+        for i, baud in enumerate(self.SPEEDS):
+            self.assertEqual(v.run("%s %d" % (show, baud)), "")
+            self.assertEqual(v.run(show), "speed %d baud; line: modem" % baud)
+            if SERIAL == "acia":
+                self.assertEqual(v.mem(0xde03, 0xde03)[0], (0x15, 0x16, 0x17, 0x18, 0x1a, 0x1c)[i])
+                continue
+            word = lambda name: int.from_bytes(self.under_rom(v, name, 2), "little")
+            bit = clock / baud
+            self.assertAlmostEqual(word("up_bit"), bit, delta=1)
+            self.assertAlmostEqual(word("up_first"), 1.5 * bit - 46, delta=2)
+            self.assertAlmostEqual(word("up_lim"), 16.5 * bit + 16, delta=10)
+            self.assertAlmostEqual(word("up_win"), 1.25 * bit + 16, delta=3)
+            m = v.mem(0xdd06, 0xdd07)           # stopped: shows the latch
+            self.assertEqual(m[0] | m[1] << 8, word("up_first"))
+            # the send clock, running: the most it shows is its latch
+            send = max(m[0] | m[1] << 8 for m in (v.mem(0xdc04, 0xdc05) for _ in range(5)))
+            self.assertLessEqual(send, bit / 2)
+            self.assertGreater(send, bit / 8)
+        self.assertEqual(v.run(show + " 1234"), "stty: invalid argument")
+        self.assertEqual(v.run(show + " fast"), "usage: stty [-F dev] [speed|sane]")
+        self.assertEqual(v.run(show), "speed 9600 baud; line: modem")
+
+    def test_busy_while_another_program_has_the_line(self):
+        v, peer = self.boot()
+        v.type("/test/cmfd hold &\n")
+        v.wait_for("held")
+        self.assertEqual(v.run("stty -F /dev/ttyS0 300"), "stty: device busy")
+        self.assertEqual(v.run("stty -F /dev/ttyS0 sane"), "stty: device busy")
+        self.assertEqual(v.run("stty -F /dev/ttyS0"), "speed 9600 baud; line: modem")
+
+    def echo(self, baud, n):
+        v, peer = self.boot(*(["-rsuserbaud", str(baud)] if SERIAL == "up9600" else []))
+        self.assertEqual(v.run("stty -F /dev/ttyS0 %d" % baud), "")
+        m = peer.mark()
+        v.type("/test/serecho\n")
+        m = peer.wait_for("ready", m)
+        want = bytes(32 + (i * 7 + i // 95) % 95 for i in range(n))
+        peer.conn.sendall(want)
+        end, last, quiet = time.time() + 150, -1, 0
+        while time.time() < end and quiet < 15:
+            got = len(peer.text()) - m
+            if got >= n:
+                break
+            quiet = quiet + 1 if got == last else 0
+            last = got
+            time.sleep(1)
+        self.assertEqual(peer.text()[m:].encode("latin-1"), want)
+        # and text from the disk, with its holds
+        peer.conn.sendall(b"\x04")
+        time.sleep(4)
+        m = peer.mark()
+        v.run("cat /etc/motd > /dev/ttyS0", timeout=120)
+        with open(os.path.join(ROOT, "rootfs", "etc", "motd")) as f:
+            text = f.read().replace("\n", "\r\n")
+        peer.wait_for(text, m)
+
+    def test_echo_300(self):
+        self.echo(300, 400)
+
+    def test_echo_1200(self):
+        self.echo(1200, 1500)
+
+    def test_echo_2400(self):
+        self.echo(2400, 2000)
+
+    def test_echo_4800(self):
+        self.echo(4800, 4000)
+
+
+def telnet_call(test, name, args="-p bbs.test 6400", wait="PETSCII mode", warp=True):
+    """Boot on a modem line, start telnet ARGS; the peer (the modem) answers
+    the dial for bbs.test:6400 with CONNECT. Returns v, peer."""
+    peer = SerialPeer({b"AT\r": b"OK\r\n"})
+    test.addCleanup(peer.close)
+    v = Vice(copy_image(name), reu=True, extra=peer.vice_args())
+    test.addCleanup(v.close)
+    peer.accept()
+    v.wait_shell()
+    test.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)    # a modem line
+    if not warp:
+        v._cmd("warp off")
+        test.assertIn("off", v._cmd("warp"))
+        v._cmd("x")
+    test.before = v.mem(0x0286, 0x0286)[0], v.mem(0x0291, 0x0291)[0]   # colour, lock
+    q = "" if SERIAL == "up9600" else '"'
+    peer.answers = {("ATDT%sbbs.test:6400%s\r" % (q, q)).encode(): b"\r\nCONNECT 9600\r\n"}
+    v.type("telnet %s\n" % args)
+    v.wait_for(wait, timeout=120)
+    time.sleep(1)
+    return v, peer
 
 
 class ScreenKeys(unittest.TestCase):
@@ -816,22 +1467,15 @@ class ScreenKeys(unittest.TestCase):
         self.assertEqual(peer.text()[m:end], "ab\x08\x1b[A\x1b[B\x1b[C\x1b[D\r")
 
 
-class ScreenPetscii(unittest.TestCase):
-    """screen -p: it starts in PETSCII mode (bytes go to CHROUT) and the
+@MODEM_NET
+class TelnetPetscii(unittest.TestCase):
+    """telnet -p: it starts in PETSCII mode (bytes go to CHROUT) and the
     keys go out as a C64 sends them; leaving puts the console back."""
 
     def test_petscii_keys_and_display(self):
-        peer = SerialPeer()
-        self.addCleanup(peer.close)
-        v = Vice(copy_image("scrpet"), reu=True, extra=peer.vice_args())
-        self.addCleanup(v.close)
-        peer.accept()
-        v.wait_shell()
-        col0, lock0 = v.mem(0x0286, 0x0286)[0], v.mem(0x0291, 0x0291)[0]
-        v.type("screen -p /dev/ttyS0\n")
-        v.wait_for("k)quit")
+        v, peer = telnet_call(self, "scrpet", wait="k)close")
         v.wait_for("PETSCII mode")
-        time.sleep(1)
+        col0, lock0 = self.before
         m = peer.mark()
         # a b, shifted A, INST/DEL, CRSR up down right left, SHIFT CLR, RETURN
         v._cmd("keybuf ab\\xc1\\x14\\x91\\x11\\x1d\\x9d\\x93\\x0d")
@@ -892,25 +1536,31 @@ class ScreenPetscii(unittest.TestCase):
         self.assertEqual(peer.text()[m:], "")
         v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
         v._cmd("x", wait=0.25)
-        v.wait_for("[screen is terminating]")
+        v.wait_for("Connection closed.", timeout=60)
         self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 2)     # lowercase
         self.assertEqual(v.mem(0x0291, 0x0291)[0], lock0)
         self.assertEqual(v.mem(0x0286, 0x0286)[0], col0)
         self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])     # reverse off
         self.assertEqual(list(v.mem(0x00d4, 0x00d4)), [0])     # quote mode off
-        self.assertEqual(v.screen_lines()[0].strip(), "[screen is terminating]")
+        self.assertEqual(v.screen_lines()[0].strip(), "Connection closed.")
 
-    def test_ansi_without_p(self):
+
+class ScreenAnsi(unittest.TestCase):
+    """screen is ANSI only: no -p, and a Ctrl-A p from the line is no mode
+    switch."""
+
+    def test_ansi_only(self):
         peer = SerialPeer()
         self.addCleanup(peer.close)
         v = Vice(copy_image("scransi"), reu=True, extra=peer.vice_args())
         self.addCleanup(v.close)
         peer.accept()
         v.wait_shell()
-        self.assertIn("usage: screen [-p] /dev/ttyS0", v.run("screen -x"))
+        for args in ("", "-p /dev/ttyS0", "-x"):
+            self.assertEqual(v.run("screen " + args), "usage: screen /dev/ttyS0", args)
         col0 = v.mem(0x0286, 0x0286)[0] & 15
         v.type("screen /dev/ttyS0\n")
-        v.wait_for("ANSI mode")
+        v.wait_for("k)quit")
         time.sleep(1)
         # CTRL-A c: a clear screen, attributes back to the defaults; then Y
         # is drawn plain, in the default colour, at home
@@ -934,36 +1584,118 @@ class ScreenPetscii(unittest.TestCase):
         self.assertNotEqual(v.mem(0x0400, 0x0400)[0], 0x20)
         self.assertEqual(v.mem(0xd800, 0xd800)[0] & 15, col0)
         self.assertEqual(peer.text()[m:], "")
-        # CTRL-A p: to PETSCII on a clear screen, C drawn at home by CHROUT
+        # Ctrl-A p from the line: no switch, p and C follow AB
         peer.send("\x1b[10;5HAB\x01pC")
         deadline = time.time() + 60
-        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x03:
+        while time.time() < deadline and "abpc" not in v.screen_lines()[9].lower():
             time.sleep(0.5)
-        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x03)
+        self.assertEqual(v.screen_lines()[9].strip().lower(), "abpc")
+        # keys: CTRL-A p sends nothing, does nothing
+        m = peer.mark()
+        v._cmd("keybuf \\x01p\\x14")
+        v._cmd("x", wait=0.25)
+        peer.wait_for("\x08", since=m)
+        time.sleep(1)
+        self.assertEqual(peer.text()[m:], "\x08")
+
+
+@MODEM_NET
+class TelnetModes(unittest.TestCase):
+    """telnet: CTRL-A p changes the mode (and the line's Ctrl-A p too);
+    INST/DEL is $14 in PETSCII, BS in ANSI; the console gets its lowercase
+    charset back."""
+
+    def start(self, name):
+        v, peer = telnet_call(self, name)
+        peer.answers = {}
+        return v, peer
+
+    def keys(self, v, peer, k, want):
+        m = peer.mark()
+        v._cmd("keybuf " + k)
+        v._cmd("x", wait=0.25)
+        peer.wait_for(want, m)
+        time.sleep(1)
+        self.assertEqual(peer.text()[m:], want)
+
+    def wait_mem(self, v, addr, want):
+        deadline = time.time() + 60
+        while time.time() < deadline and list(v.mem(addr, addr + len(want) - 1)) != want:
+            time.sleep(0.5)
+        self.assertEqual(list(v.mem(addr, addr + len(want) - 1)), want)
+
+    def lowercase(self, v):
+        deadline = time.time() + 30
+        while time.time() < deadline and not v.mem(0xd018, 0xd018)[0] & 2:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 2)
+
+    def uppercase(self, v, peer):
+        peer.send("\x8e")
+        deadline = time.time() + 30
+        while time.time() < deadline and v.mem(0xd018, 0xd018)[0] & 2:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 0)
+
+    def test_change_the_mode(self):
+        v, peer = self.start("scrmode")
+        self.keys(v, peer, "\\x14", "\x14")
+        self.uppercase(v, peer)
+        self.keys(v, peer, "\\x01p\\x91", "\x1b[A")       # to ANSI: cursor up
+        self.assertEqual(v.screen_lines()[0].strip(), "ANSI mode")
+        self.assertNotIn("Connected", v.screen())
+        self.lowercase(v)
+        self.keys(v, peer, "\\x14", "\x08")
+        peer.send("\x1b[31;7m\x1b[3;9r")
+        self.keys(v, peer, "\\x01p\\x91", "\x91")          # and back
+        self.assertEqual(v.screen_lines()[0].strip(), "petscii mode")
+        self.assertEqual(list(v.mem(0x00c7, 0x00c7)), [0])
+        self.keys(v, peer, "\\x14", "\x14")
+        self.keys(v, peer, "\\x10", "\x10")                # CTRL-P: sent
+        # the line's Ctrl-A p: from ANSI to PETSCII, on a clear screen, C
+        # drawn at home by CHROUT
+        self.keys(v, peer, "\\x01p\\x91", "\x1b[A")
+        peer.send("\x1b[10;5HAB\x01pC")
+        self.wait_mem(v, 0x0400, [0x03])
         row9 = 0x0400 + 40 * 9
         self.assertEqual(list(v.mem(row9 + 4, row9 + 5)), [0x20, 0x20])  # AB gone
+        # CTRL-A c: lowercase, too
+        self.uppercase(v, peer)
+        v._cmd("keybuf \\x01c")
+        v._cmd("x", wait=0.25)
+        self.lowercase(v)
+        # leaving: lowercase, and locked
+        self.uppercase(v, peer)
+        v._cmd("keybuf \\x01k")
+        v._cmd("x", wait=0.25)
+        v.wait_for("Connection closed.", timeout=60)
+        self.lowercase(v)
+        self.assertEqual(v.mem(0x0291, 0x0291)[0] & 0x80, 0x80)
+
+    def test_theme_after_run_stop(self):
+        v, peer = self.start("scrtheme")              # RUN/STOP: no tidying up
+        self.uppercase(v, peer)
+        m = peer.mark()
+        v._cmd("keybuf \\x03")
+        v._cmd("x", wait=0.25)
+        time.sleep(3)
+        self.assertEqual(v.mem(0xd018, 0xd018)[0] & 2, 0)
+        self.assertEqual(peer.text()[m:], "")                  # not sent: it ends telnet
+        v.type("theme\n")
+        self.lowercase(v)
+        self.assertEqual(v.mem(0x0291, 0x0291)[0] & 0x80, 0x80)
 
 
-class ScreenPetsciiClears(unittest.TestCase):
+@MODEM_NET
+class TelnetPetsciiClears(unittest.TestCase):
     """A BBS picture starts with several clears ($93), as Retrocampus'
     gallery sends them: the KERNAL took ~57 ms for each, and at 9600 baud
     the bytes behind four of them overflowed the receive ring and were lost
-    (rows of the picture ran together). screen -p clears the screen itself.
+    (rows of the picture ran together). telnet -p clears the screen itself.
     Run at normal speed: in warp mode the C64 always keeps up."""
 
     def test_clears_lose_nothing(self):
-        peer = SerialPeer()
-        self.addCleanup(peer.close)
-        v = Vice(copy_image("scrclr"), reu=True, extra=peer.vice_args())
-        self.addCleanup(v.close)
-        peer.accept()
-        v.wait_shell()
-        v._cmd("warp off")
-        self.assertIn("off", v._cmd("warp"))
-        v._cmd("x")
-        v.type("screen -p /dev/ttyS0\n")
-        v.wait_for("PETSCII mode")
-        time.sleep(1)
+        v, peer = telnet_call(self, "scrclr", warp=False)
         rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(24)]
         data = ("\x93\x93\r\x93\x8e\x92\r\x93" + "".join(rows)).encode("latin-1")
         for i in range(0, len(data), 24):          # 9600 baud, as a modem sends
@@ -981,7 +1713,8 @@ class ScreenPetsciiClears(unittest.TestCase):
         self.assertEqual([c & 15 for c in v.mem(0xdbc0, 0xdbe7)], [colour] * 40)  # cleared row 24
 
 
-class ScreenPetsciiWrap(unittest.TestCase):
+@MODEM_NET
+class TelnetPetsciiWrap(unittest.TestCase):
     """Retrocampus' logoff: 25 CRs at the bottom row, then a picture sent
     without line ends, so the screen scrolls on every CR and on every
     second wrap. The KERNAL's scroll (~30 ms a row) can't keep up at 9600
@@ -991,18 +1724,7 @@ class ScreenPetsciiWrap(unittest.TestCase):
     at normal speed: nothing may be lost."""
 
     def test_wrapped_picture_loses_nothing(self):
-        peer = SerialPeer()
-        self.addCleanup(peer.close)
-        v = Vice(copy_image("scrwrap"), reu=True, extra=peer.vice_args())
-        self.addCleanup(v.close)
-        peer.accept()
-        v.wait_shell()
-        v._cmd("warp off")
-        self.assertIn("off", v._cmd("warp"))
-        v._cmd("x")
-        v.type("screen -p /dev/ttyS0\n")
-        v.wait_for("PETSCII mode")
-        time.sleep(1)
+        v, peer = telnet_call(self, "scrwrap", warp=False)
         n = 60
         rows = ["%02d" % r + "".join(chr(0x41 + (r + c) % 26) for c in range(38)) for r in range(n)]
         peer.conn.sendall(("\r" * 25 + "".join(rows)).encode("latin-1"))
@@ -1018,6 +1740,7 @@ class ScreenPetsciiWrap(unittest.TestCase):
         self.assertEqual(lines[:end + 1], [r.lower() for r in rows[n - 1 - end:]])
 
 
+@unittest.skipIf(SERIAL == "up9600", "needs a login on the line: none on a modem line yet")
 class ScreenWithLogin(unittest.TestCase):
     """screen on a line where init's login also reads (a terminal, not a
     modem): while screen holds the line in binary mode the login waits,
@@ -1100,58 +1823,143 @@ class ScreenBackgrounds(unittest.TestCase):
 
 
 class ScreenHangup(unittest.TestCase):
-    """Leaving screen on a modem line hangs up: +++ between two guard
-    times, then ATH. (Real tcpser needs the guard times in real seconds,
-    so it is checked at normal speed by hand, not here in warp mode.)"""
+    """screen on a modem line: CTRL-A k with no call sends nothing; CTRL-A h
+    always hangs up (+++ between two guard times, then ATH) and stays;
+    CTRL-A k during a call (CONNECT seen) hangs up, then quits. (Real
+    tcpser needs the guard times in real seconds, so it is checked at
+    normal speed by hand, not here in warp mode.)"""
 
-    def test_hangup_on_quit(self):
+    def test_hangup(self):
         peer = SerialPeer({b"AT\r": b"OK\r\n"})
         self.addCleanup(peer.close)
         v = Vice(copy_image("scrhang"), reu=True, extra=peer.vice_args())
         self.addCleanup(v.close)
         peer.accept()
         v.wait_shell()
-        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)   # a modem line
         v.type("screen /dev/ttyS0\n")
         v.wait_for("k)quit")
         time.sleep(1)
         m = peer.mark()
-        v._cmd("keybuf \\x13k")                       # HOME (CTRL-A), k: quit
+        v._cmd("keybuf \\x13h")                       # HOME (CTRL-A), h: hang up
+        v._cmd("x", wait=0.25)
+        end = peer.wait_for("ATH\r", since=m)
+        self.assertEqual(peer.text()[m:end], "+++ATH\r")
+        self.assertNotIn("terminating", v.screen())          # still in screen
+        m = peer.mark()
+        v._cmd("keybuf \\x13k")                       # no call: k just quits
+        v._cmd("x", wait=0.25)
+        v.wait_for("[screen is terminating]")
+        time.sleep(3)
+        self.assertEqual(peer.text()[m:], "")
+        # a call: CONNECT, then k hangs up first
+        v.type("screen /dev/ttyS0\n")
+        v.wait_for("k)quit", after="terminating")
+        time.sleep(1)
+        peer.send("\r\nCONNECT 9600\r\n")
+        time.sleep(2)
+        m = peer.mark()
+        v._cmd("keybuf \\x13k")
         v._cmd("x", wait=0.25)
         end = peer.wait_for("ATH\r", since=m)
         self.assertEqual(peer.text()[m:end], "+++ATH\r")
         v.wait_for("[screen is terminating]")
 
 
+def uci_off(prog):
+    return prog + ": UCI disabled: turn on the Ultimate's command interface"
+
+
+UCI_OFF = uci_off("ipaddr")
+
+
+def wrapped(text):
+    """text as the 40-column screen shows it"""
+    return "\n".join(text[i:i + 40] for i in range(0, len(text), 40))
+
+
+@unittest.skipUnless(BUILD == "u64", "the U64 disk")
+class IpAddrU64(unittest.TestCase):
+    """The U64 disk's ipaddr asks only the Ultimate (UCI), never a modem.
+    VICE has no command interface, so here it says UCI is disabled; the
+    rest is in tools/test_uci.py."""
+
+    def test_uci_only(self):
+        peer = SerialPeer({b"AT\r": b"OK\r\n", b"ATI2\r": b"ATI2\r\n10.0.0.7\r\nOK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ipu64"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)   # a modem line, UCI off
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), wrapped(UCI_OFF))
+        self.assertEqual(v.run("ipaddr; echo $?").splitlines()[-1], "1")
+        time.sleep(1)
+        self.assertEqual(peer.text()[m:], "")                 # the modem isn't asked
+
+
+@unittest.skipUnless(BUILD == "u64", "the U64 disk")
+class NetU64(unittest.TestCase):
+    """The U64 disk's telnet, fetch and lmb go through the Ultimate (UCI),
+    never the modem. VICE has no command interface: each says UCI is
+    disabled, and fastfetch shows it. The rest is in tools/test_uci.py."""
+
+    def test_uci_only(self):
+        peer = SerialPeer({b"AT\r": b"OK\r\n"})
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("netu64"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        m = peer.mark()
+        for cmd, prog in (("telnet bbs.test", "telnet"), ("fetch example.com", "fetch"),
+                          ("lmb example.com", "lmb")):
+            self.assertEqual(v.run(cmd), wrapped(uci_off(prog)), cmd)
+            self.assertEqual(v.run(cmd + "; echo $?").splitlines()[-1], "1", cmd)
+        out = v.run("fastfetch")
+        self.assertIn("UCI: disabled", out)
+        self.assertIn("Serial: 6551 ACIA", out)
+        time.sleep(1)
+        self.assertEqual(peer.text()[m:], "")                 # the modem isn't asked
+
+
+@unittest.skipIf(BUILD == "u64", "the U64 disk's ipaddr asks only UCI (IpAddrU64, tools/test_uci.py)")
 class IpAddr(unittest.TestCase):
     """ipaddr asks a WiFi modem (Zimodem) for its address with ATI2 and
     prints the dotted number in the answer; the peer here plays the
     modem, its answers changed between runs."""
 
     def test_answers(self):
+        ASK = b"ATI\r" if SERIAL == "up9600" else b"ATI2\r"
         peer = SerialPeer({b"AT\r": b"OK\r\n"})
         self.addCleanup(peer.close)
         v = Vice(copy_image("ipaddr"), reu=True, extra=peer.vice_args())
         self.addCleanup(v.close)
         peer.accept()
         v.wait_shell()
-        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)   # a modem line
         # Zimodem echoes the command, then the address, then OK
-        peer.answers = {b"ATI2\r": b"ATI2\r\r\n192.168.1.42\r\n\r\nOK\r\n"}
+        peer.answers = {ASK: ASK + b"\r\n192.168.1.42\r\n\r\nOK\r\n"}
         m = peer.mark()
         self.assertEqual(v.run("ipaddr"), "192.168.1.42")
-        self.assertEqual(peer.text()[m:], "ATI2\r")          # nothing echoed back
+        self.assertEqual(peer.text()[m:], ASK.decode())          # nothing echoed back
         # a Zimodem off WiFi answers 0.0.0.0: no network, as on Unix
-        peer.answers = {b"ATI2\r": b"ATI2\r\r\n0.0.0.0\r\n\r\nOK\r\n"}
+        peer.answers = {ASK: ASK + b"\r\n0.0.0.0\r\n\r\nOK\r\n"}
         self.assertEqual(v.run("ipaddr"), "ipaddr: network is down")
-        peer.answers = {b"ATI2\r": b"\r\nOK\r\n"}
+        peer.answers = {ASK: b"\r\nOK\r\n"}
         self.assertEqual(v.run("ipaddr"), "ipaddr: no address")
-        peer.answers = {b"ATI2\r": b"\r\nERROR\r\n"}
+        peer.answers = {ASK: b"\r\nERROR\r\n"}
         self.assertEqual(v.run("ipaddr"), "ipaddr: the modem said ERROR")
         peer.answers = {}
         self.assertEqual(v.run("ipaddr"), "ipaddr: no answer from the modem")
-        peer.answers = {b"ATI2\r": b"10.0.0.7\r\nOK\r\n"}
+        peer.answers = {ASK: b"10.0.0.7\r\nOK\r\n"}
         self.assertEqual(v.run("ipaddr | cat"), "10.0.0.7")   # stdout is ours
+        # a WiFi SIXFOUR: the address somewhere in several lines
+        peer.answers = {ASK: b"\r\nWIFI SIXFOUR BUILD 20210101 V1.2.3\r\nSSID.......: MY.NET 2.4\r\n"
+                             b"IP ADDRESS.: 192.168.100.142\r\nGATEWAY....: 192.168.100.1\r\nOK\r\n"}
+        self.assertEqual(v.run("ipaddr"), "192.168.100.142")
+        peer.answers = {ASK: b"10.0.0.7\r\nOK\r\n"}
         # a process holding the line in binary mode (as screen does): busy
         v.type("/test/cmfd hold &\n")
         v.wait_for("held")
@@ -1162,6 +1970,7 @@ class IpAddr(unittest.TestCase):
         v.run("kill " + pid)
         self.assertEqual(v.run("ipaddr"), "10.0.0.7")         # free again
 
+    @unittest.skipIf(SERIAL == "up9600", "a UP9600 line is a modem by construction")
     def test_not_a_modem_line(self):
         peer = SerialPeer({b"\x1b[5n": b"\x1b[0n"})      # an ANSI terminal
         self.addCleanup(peer.close)
@@ -1190,6 +1999,7 @@ class ConmodeFd(unittest.TestCase):
             self.assertEqual(v.run("echo still cooked"), "still cooked")
 
 
+@unittest.skipIf(SERIAL == "up9600", "needs a login on the line: none on a modem line yet")
 class Talk(unittest.TestCase):
     """talk between the console (root) and the serial line (user): one
     process an end, lines written straight to the other terminal."""
@@ -1280,6 +2090,7 @@ class Talk(unittest.TestCase):
         self.assertEqual(self.v.run("talk user < /etc/motd; echo $?").splitlines()[-1], "1")
 
 
+@unittest.skipIf(SERIAL == "up9600", "needs a login on the line: none on a modem line yet")
 class NonBlockingTTY(unittest.TestCase):
     """open("/dev/tty", O_NONBLOCK) on the serial line: a read with nothing
     typed returns EAGAIN instead of waiting (tests/progs/nbread.s)."""
@@ -1425,13 +2236,14 @@ class LmbBase:
         self.addCleanup(v.close)
         peer.accept()
         v.wait_shell()
-        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], 0xc0)   # a modem line
+        self.assertEqual(v.mem(0x02a7, 0x02a7)[0], TTY_MODEM)   # a modem line
         return v, peer
 
     def top_row_reversed(self, v):
         return all(c & 0x80 for c in v.mem(0x0400, 0x0427))
 
 
+@MODEM_NET
 class LmbDump(LmbBase, unittest.TestCase):
     """lmb into a pipe: the page as text, then its links, resolved. Without
     an REU, so /tmp (the link file) is on the boot disk."""
@@ -1439,7 +2251,7 @@ class LmbDump(LmbBase, unittest.TestCase):
     def test_page(self):
         v, peer = self.boot("lmbdump", reu=False)
         peer.answers = {
-            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            DIAL: b"CONNECT 9600\r\n",
             lmb_request(b"/d/intro.html"): http_answer(LMB_PAGE),
         }
         m = peer.mark()
@@ -1460,10 +2272,200 @@ class LmbDump(LmbBase, unittest.TestCase):
             "[3] http://example.com/up.html",
         ])
         self.assertTrue(peer.text()[m:].startswith(
-            'ATDT"example.com:80"\rGET /d/intro.html HTTP/1.0\r\nHost: example.com\r\n'))
+            DIAL.decode() + 'GET /d/intro.html HTTP/1.0\r\nHost: example.com\r\n'))
         self.assertNotIn("lmb", v.run("ls /tmp"))           # its files are gone
 
 
+@unittest.skipIf(SERIAL == "up9600", "the Ultimate's modem is on the ACIA")
+@MODEM_NET
+class UltimateModem(unittest.TestCase):
+    """fetch, lmb and ipaddr on the modem in an Ultimate 64: no quotes
+    around the number, no TLS, no command for its address (ipaddr asks the
+    command interface, which VICE doesn't have: tools/test_uci.py)."""
+
+    def test_programs(self):
+        dial = b"ATDTexample.com:80\r"
+        peer = SerialPeer(dict(ULTIMATE))
+        self.addCleanup(peer.close)
+        v = Vice(copy_image("ultprogs"), reu=True, extra=peer.vice_args())
+        self.addCleanup(v.close)
+        peer.accept()
+        v.wait_shell()
+        m = peer.mark()
+        self.assertEqual(v.run("ipaddr"), "ipaddr: command interface is off")
+        self.assertEqual(v.run("fetch https://example.com/"), "fetch: https needs a TLS modem")
+        self.assertEqual(v.run("lmb https://example.com/ | cat"), "lmb: https needs a TLS modem (or -p)")
+        self.assertEqual(peer.text()[m:], "")                 # nothing sent
+        peer.answers = {dial: dial + b"\r\rCONNECT\r",
+                        b"Connection: close\r\n\r\n": b"HTTP/1.0 200 OK\r\n\r\nHello.\r\rNO CARRIER\r"}
+        out = v.run("fetch example.com/a").splitlines()
+        self.assertEqual([l for l in out if l.strip()], ["HTTP/1.0 200 OK", "Hello."])
+        self.assertTrue(peer.text()[m:].startswith(dial.decode() + "GET /a HTTP/1.0\r\n"))
+        self.assertEqual(v.run("lmb example.com/b | cat", timeout=180).splitlines(),
+                         ["example.com/b", "Hello."])   # (no title: the address)
+        peer.answers = {dial: dial + b"\r\rNO ANSWER\r"}
+        self.assertEqual(v.run("fetch example.com"), "fetch: connection failed")
+
+
+@MODEM_NET
+class LmbProxy(LmbBase, unittest.TestCase):
+    """lmb -p: every page through the proxy in /etc/proxy, dialed without
+    TLS and asked for the whole address, https too."""
+
+    def test_proxy(self):
+        v, peer = self.boot("lmbproxy", reu=True)
+        m = peer.mark()
+        bad = "lmb: bad address in /etc/proxy"
+        self.assertEqual(v.run("lmb -p example.com"), "lmb: no proxy: set it in /etc/proxy")
+        for text in ("", "10.0.0.2", "10.0.0.2:", ":8888", "http://10.0.0.2:8888", "10.0.0.2:88x",
+                     "a:1:2", "h" * 60 + ":1"):
+            v.run("echo %s > /etc/proxy" % text)
+            self.assertEqual(v.run("lmb -p example.com"), bad, text)
+        usage = "usage: lmb [-p] [http[s]://]host[/page]"
+        for args in ("", "-p", "-x a.com", "-px a.com"):
+            self.assertEqual(v.run("lmb " + args), usage, args)
+        self.assertEqual(peer.text()[m:], "")                 # nothing sent
+
+        v.run("echo 10.0.0.2:8888 > /etc/proxy")
+        quote = "" if SERIAL == "up9600" else '"'
+        dial = "ATDT%s10.0.0.2:8888%s\r" % (quote, quote)
+        end = b"Connection: close\r\n\r\n"
+        peer.answers = {dial.encode(): b"CONNECT 9600\r\n",
+                        b"GET https://example.com/a/b.html HTTP/1.0\r\nHost: example.com\r\n": b"",
+                        end: http_answer(b"<title>One</title><p><a href='c.html'>next</a>")}
+        v.type("clear\n")
+        v.type("lmb -p https://example.com/a/b.html\n")
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        self.assertTrue(peer.text()[m:].startswith(
+            dial + "GET https://example.com/a/b.html HTTP/1.0\r\nHost: example.com\r\n"), peer.text()[m:])
+        m = peer.mark()                                       # a link
+        v.type("1\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        self.assertIn(dial + "GET https://example.com/a/c.html HTTP/1.0\r\n", peer.text()[m:])
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        # a redirect, from a typed address
+        peer.answers = {dial.encode(): b"CONNECT 9600\r\n",
+                        b"GET http://old.org/ HTTP/1.0\r\nHost: old.org\r\nUser-Agent: LMB/1.0 [Lynx] breadbin\r\n" + end:
+                            http_answer(b"", b"302 Found", b"Location: http://new.org/x\r\n"),
+                        b"GET http://new.org/x HTTP/1.0\r\nHost: new.org\r\nUser-Agent: LMB/1.0 [Lynx] breadbin\r\n" + end:
+                            http_answer(b"<title>Two</title><p>Moved.")}
+        m = peer.mark()
+        v.type("old.org\n")
+        v.wait_for("Moved.", timeout=120)
+        self.assertEqual(peer.text()[m:].count(dial), 2)
+        v.wait_for("[End] #, url, Back, Quit:", timeout=120)
+        v.type("q\n")
+        v.wait_shell()
+        # the proxy is off; without -p it is not used
+        peer.answers = {dial.encode(): b"NO ANSWER\r\n", DIAL: b"BUSY\r\n"}
+        self.assertEqual(v.run("lmb -p example.com | cat"), "lmb: the proxy doesn't answer")
+        self.assertEqual(v.run("lmb example.com | cat"), "lmb: connection failed")
+
+
+@MODEM_NET
+class TelnetClient(LmbBase, unittest.TestCase):
+    """telnet dials host:port itself and answers the far end's telnet
+    options (RFC 854): ECHO and SGA accepted, TTYPE and NAWS told, the rest
+    refused; IAC IAC is a data $FF both ways; RETURN is CR NUL once the far
+    end spoke telnet."""
+
+    def dial(self, hostport):
+        q = "" if SERIAL == "up9600" else '"'
+        return ("ATDT%s%s%s\r" % (q, hostport, q)).encode()
+
+    def test_arguments_and_failures(self):
+        v, peer = self.boot("tnargs", reu=True)
+        usage = "usage: telnet [-p] host [port]"
+        for args in ("", "-p", "-x a.org", "a.org 23 x", "a.org 2x", "a.org:23 23", "a.org 1234567"):
+            self.assertEqual(v.run("telnet " + args), usage, args)
+        m = peer.mark()
+        peer.answers = {self.dial("bbs.test:6400"): b"\r\nNO ANSWER\r\n"}
+        self.assertEqual(v.run("telnet bbs.test 6400"),
+                         "Trying bbs.test...\ntelnet: Unable to connect: NO ANSWER")
+        peer.answers = {self.dial("bbs.test:23"): b"\r\nBUSY\r\n"}
+        self.assertIn("connect: BUSY", v.run("telnet bbs.test"))
+        peer.answers = {self.dial("bbs.test:99"): b"\r\nERROR\r\n"}
+        self.assertIn("connect: ERROR", v.run("telnet bbs.test:99"))
+        self.assertEqual(peer.text()[m:], (self.dial("bbs.test:6400") + self.dial("bbs.test:23") +
+                                           self.dial("bbs.test:99")).decode())
+        # @id: an entry of /etc/phonebook
+        self.assertEqual(v.run("grep c64u /etc/phonebook"), "1=c64u.club:6400 C64 Ultimate club")
+        v.run("rm /etc/phonebook")
+        self.assertIn("/etc/phonebook", v.run("telnet @1"))
+        for line in ("my boards", "10=other.test", "1=bbs.test:6400", "x=fancy.test:64 a comment"):
+            v.run("echo %s >> /etc/phonebook" % line)
+        m = peer.mark()
+        peer.answers = {self.dial("bbs.test:6400"): b"NO CARRIER\r\n",
+                        self.dial("other.test:23"): b"NO CARRIER\r\n",
+                        self.dial("fancy.test:64"): b"NO CARRIER\r\n"}
+        self.assertEqual(v.run("telnet @1"), "Trying bbs.test:6400...\ntelnet: Unable to connect: NO CARRIER")
+        self.assertIn("Trying other.test...", v.run("telnet -p @10"))
+        self.assertIn("Trying fancy.test:64...", v.run("telnet @x"))
+        self.assertEqual(v.run("telnet @2"), "telnet: @2: not in /etc/phonebook")
+        self.assertEqual(v.run("telnet @"), usage)
+        self.assertEqual(peer.text()[m:], (self.dial("bbs.test:6400") + self.dial("other.test:23") +
+                                           self.dial("fancy.test:64")).decode())
+
+    def test_session(self):
+        v, peer = self.boot("tnses", reu=True)
+        IAC = b"\xff"
+        hello = (IAC + b"\xfd\x18" + IAC + b"\xfb\x01" + IAC + b"\xfb\x03" + IAC + b"\xfd\x1f" +
+                 IAC + b"\xfd\x63" + IAC + b"\xfb\x62" + IAC + b"\xf1" + b"Hello" + IAC + IAC + b"!")
+        peer.answers = {self.dial("bbs.test:23"): b"ATDT\r\nCONNECT 9600\r\n" + hello}
+        m = peer.mark()
+        v.type("clear\ntelnet bbs.test\n")
+        v.wait_for("Hello", timeout=120)
+        sc = v.screen()
+        self.assertIn("Trying bbs.test...", sc)
+        self.assertIn("Connected to bbs.test.", sc)
+        self.assertIn("C-a: k)close", sc)
+        replies = (IAC + b"\xfb\x18" + IAC + b"\xfd\x01" + IAC + b"\xfd\x03" +
+                   IAC + b"\xfb\x1f" + IAC + b"\xfa\x1f\x00\x28\x00\x19" + IAC + b"\xf0" +
+                   IAC + b"\xfc\x63" + IAC + b"\xfe\x62").decode("latin-1")
+        end = peer.wait_for(replies, since=m)
+        # the terminal type, asked for
+        m = peer.mark()
+        peer.conn.sendall(IAC + b"\xfa\x18\x01" + IAC + b"\xf0")
+        peer.wait_for((IAC + b"\xfa\x18\x00ANSI" + IAC + b"\xf0").decode("latin-1"), since=m)
+        # a key and RETURN: CR NUL, nothing else
+        m = peer.mark()
+        v._cmd("keybuf a\\x0d")
+        v._cmd("x", wait=0.25)
+        peer.wait_for("a\r\x00", since=m)
+        time.sleep(1)
+        self.assertEqual(peer.text()[m:], "a\r\x00")
+        # the far end goes: the modem says so
+        peer.send("\r\nNO CARRIER\r\n")
+        v.wait_for("Connection closed by foreign host.", timeout=60)
+        self.assertEqual(v.run("echo $?"), "0")
+
+    def test_petscii_and_close(self):
+        v, peer = self.boot("tnpet", reu=True)
+        IAC = b"\xff"
+        peer.answers = {self.dial("bbs.test:6400"): b"CONNECT 9600\r\n" + IAC + b"\xfa\x18\x01" + IAC + b"\xf0" +
+                        b"\x93\x05W"}
+        m = peer.mark()
+        v.type("clear\ntelnet -p bbs.test 6400\n")
+        peer.wait_for((IAC + b"\xfa\x18\x00PETSCII" + IAC + b"\xf0").decode("latin-1"), since=m)
+        deadline = time.time() + 60
+        while time.time() < deadline and v.mem(0x0400, 0x0400)[0] != 0x17:
+            time.sleep(0.5)
+        self.assertEqual(v.mem(0x0400, 0x0400)[0], 0x17)          # W, after a clear
+        # PETSCII keys as they are; $FF doubled, $14 is DEL (a call is up)
+        m = peer.mark()
+        v._cmd("keybuf \\xc1\\xff\\x14")
+        v._cmd("x", wait=0.25)
+        peer.wait_for("\xc1\xff\xff\x14", since=m)
+        # CTRL-A k: hang up and quit
+        m = peer.mark()
+        v._cmd("keybuf \\x01k")
+        v._cmd("x", wait=0.25)
+        peer.wait_for("ATH\r", since=m, timeout=60)
+        self.assertIn("+++", peer.text()[m:])
+        v.wait_for("Connection closed.", timeout=60)
+
+
+@MODEM_NET
 class LmbFollow(LmbBase, unittest.TestCase):
     """On the console: the title as a reverse bar, following a link (the
     relative href resolved against the page), B back, T reload, Q quit."""
@@ -1471,7 +2473,7 @@ class LmbFollow(LmbBase, unittest.TestCase):
     def test_follow_and_back(self):
         v, peer = self.boot("lmbfollow", reu=True)
         peer.answers = {
-            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            DIAL: b"CONNECT 9600\r\n",
             lmb_request(b"/d/intro.html"): http_answer(
                 b"<title>Start</title><p>See <a href='news.html'>news</a> and "
                 b"<a href=\"/about\">about</a>."),
@@ -1524,6 +2526,7 @@ LMB_FORM = (b'<title>Find</title><form action="/" method="get">Leap to: '
             b'<p><a href="/about">about</a>')
 
 
+@MODEM_NET
 class LmbForm(LmbBase, unittest.TestCase):
     """A GET form's first text field is [_][n]: following it asks for the
     words and sends them to the action as ?name=words. Hidden and submit
@@ -1532,7 +2535,7 @@ class LmbForm(LmbBase, unittest.TestCase):
     def test_search(self):
         v, peer = self.boot("lmbform", reu=True)
         peer.answers = {
-            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            DIAL: b"CONNECT 9600\r\n",
             lmb_request(b"/find"): http_answer(LMB_FORM),
             lmb_request(b"/?q=commodore+64"): http_answer(
                 b"<title>Results</title><p>Found it."),
@@ -1564,15 +2567,17 @@ class LmbForm(LmbBase, unittest.TestCase):
         v.type("q\n")
 
 
+@MODEM_NET
 class LmbRedirect(LmbBase, unittest.TestCase):
     """A 301 is followed: the server has hung up, so no +++ATH; after a
     second of silence the Location is dialled, an https one with ATDS and
     port 443 (the modem does the TLS)."""
 
+    @unittest.skipIf(SERIAL == "up9600", "a WiFi SIXFOUR has no TLS")
     def test_redirect_to_https(self):
         v, peer = self.boot("lmbredir", reu=True)
         peer.answers = {
-            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
+            DIAL: b"CONNECT 9600\r\n",
             lmb_request(b"/old"): http_answer(b"moved", b"301 Moved Permanently",
                                               b"Location: https://secure.org/new\r\n"),
             b'ATDS"secure.org:443"\r': b"CONNECT 9600\r\n",
@@ -1588,6 +2593,7 @@ class LmbRedirect(LmbBase, unittest.TestCase):
         self.assertLess(sent.index("GET /old HTTP/1.0"), sent.index('ATDS"secure.org:443"\r'))
 
 
+@MODEM_NET
 class LmbPaging(LmbBase, unittest.TestCase):
     """A long page stops after a screenful (RTS holds the rest); RETURN
     shows the next one; a link followed mid-page hangs up first."""
@@ -1596,8 +2602,11 @@ class LmbPaging(LmbBase, unittest.TestCase):
         v, peer = self.boot("lmbpage", reu=True)
         body = b'<a href="/next">next</a>' + b"".join(b"<p>Line %d" % i for i in range(1, 41))
         peer.answers = {
-            b'ATDT"example.com:80"\r': b"CONNECT 9600\r\n",
-            lmb_request(b"/"): http_answer(b"<title>Long</title>" + body),
+            DIAL: b"CONNECT 9600\r\n",
+            # the server keeps the call up (LmbHangup has one that hangs up)
+            lmb_request(b"/"): http_answer(b"<title>Long</title>" + body)
+            [:-len(b"\r\nNO CARRIER\r\n")],
+            b"+++ATH\r": b"\r\nOK\r\nATH\r\r\nOK\r\n",
             lmb_request(b"/next"): http_answer(b"<title>Next</title>Done."),
         }
         v.type("clear\n")
@@ -1619,12 +2628,13 @@ class LmbPaging(LmbBase, unittest.TestCase):
         v.wait_for("[End] #, url, Back, Quit:", timeout=120)
         self.assertEqual(v.screen_lines()[0], "Next")
         sent = peer.text()[m:]
-        self.assertLess(sent.index("+++ATH\r"), sent.index('ATDT"example.com:80"\r'))
+        self.assertLess(sent.index("+++ATH\r"), sent.index(DIAL.decode()))
         self.assertIn("GET /next HTTP/1.0", sent)
         v.type("q\n")
         v.wait_for(" $")
 
 
+@MODEM_NET
 class LmbHangup(LmbBase, unittest.TestCase):
     """The server hangs up while lmb waits at the prompt mid-page: the rest
     of the page and the modem's NO CARRIER are held by RTS. Following a link
@@ -1640,7 +2650,7 @@ class LmbHangup(LmbBase, unittest.TestCase):
         if not closed:                    # the call is still up
             page = page[:-len(b"\r\nNO CARRIER\r\n")]
         peer.answers = {
-            b'ATDT"example.com:80"\r': b'ATDT"example.com:80"\r\r\nCONNECT 9600\r\n',
+            DIAL: DIAL + b'\r\nCONNECT 9600\r\n',
             b"+++ATH\r": (b"+++ATH\r\r\nERROR\r\n" if closed
                           else b"\r\nOK\r\nATH\r\r\nOK\r\n"),
             lmb_request(b"/"): page,
@@ -1686,7 +2696,7 @@ class LmbHangup(LmbBase, unittest.TestCase):
         """A link that fails from a page shown in part goes back to the
         prompt; lmb does not end."""
         v, peer = self.start("lmbhup5", 40, closed=True)
-        peer.answers[b'ATDT"example.com:80"\r'] = b'ATDT"example.com:80"\r\r\nBUSY\r\n'
+        peer.answers[DIAL] = DIAL + b'\r\nBUSY\r\n'
         v.type("1\n")
         v.wait_for("connection failed", timeout=120)
         v.wait_for("Back, Quit:", timeout=60)

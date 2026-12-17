@@ -3,10 +3,11 @@ files:  ls cat cp mv rm mkdir rmdir
         touch
 text:   echo grep wc tee tail sort
 system: ps htop kill jobs fg bg free df
-        uptime date uname version
+        uptime date uname version stty
         sleep clear theme fastfetch
 users:  login whoami passwd who talk
         mail screen ipaddr fetch lmb
+        serial telnet
 code:   basic as
 games:  chess tetris
 disks:  mount umount format fsck sync

@@ -144,8 +144,24 @@ K_F1    = $85
 K_F3    = $86
 K_F5    = $87
 K_F7    = $88
+; SYS_CONMODE on the serial line: line operations (with + $80, X = fd)
+CM_SPEED = $40          ; + 0-5: 300, 600, 1200, 2400, 4800, 9600 baud
+CM_GET   = $48          ; -> A = speed code + kind * 16
+CM_KIND  = $50          ; + 1 plain, 2 ANSI terminal, 3 modem
+CM_CALL  = $57          ; UP9600: a call is up, the line is this process's
 ESC     = $1b           ; ESC = row+32 col+32, ESC R/r reverse, ESC K clear eol,
                         ; ESC C fg+32 bg+32 border+32 colours
+
+; the U64 disk: the Ultimate's command interface (lib/ucinet.s)
+TTY_UCI  = $04          ; tty_on ($02A7) bit 2: UCI is enabled (boot found it)
+UCI_PID  = $02AD        ; the process that has UCI, 0: none (tty.s, U64 build)
+UCI_SOCK = $02AE        ; its socket + 1, 0: none
+UE_HOST    = 1          ; uci_open's errors (uci_err: the text)
+UE_REFUSED = 2
+UE_TIMEOUT = 3
+UE_BUSY    = 4
+UE_OFF     = 5
+UE_IO      = 6
 
 ; signals
 SIGHUP  = 1

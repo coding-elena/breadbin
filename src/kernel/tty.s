@@ -52,6 +52,26 @@ CMD_THR   = $01         ; DTR, receive IRQ on, RTS off, transmit IRQ off
 RXSTOP    = 200         ; receive ring this full: RTS off (56 bytes to spare)
 RXGO      = 50          ; and down to less than this: RTS on again
 CTL_SPEED = $1c         ; 8N1, internal clock, 9600 baud on a SwiftLink
+SPD_BOOT  = 5           ; the speed at boot: 0 = 300, 1 = 600 ... 5 = 9600
+SPD_N     = 6
+; the UP9600 (docs/design-userport.md): CIA 2 port B, PB1 RTS out (1 = on),
+; PB2 DTR, PB6 CTS in (1 = send). PB1 is the only output (DDR $02; PB7 is
+; timer B's, PBON), so the port is written whole: no read-modify-write an NMI
+; could undo. PB2 always holds a 0: the line is dropped by making it an
+; output (DDR $06), and pulled up otherwise. Bit 7 is timer B's (PBON), so
+; what is written there does nothing. VICE takes eight pulses on it with no
+; read of port B between them for Dallmann's probe, and puts a $00 byte into
+; the shift register; the bit clock pulses it at every byte, so up_byte
+; reads the port once a byte. A real card doesn't care.
+CIA2_PB   = $dd01
+CIA2_DDRB = $dd03
+PB_RTSON  = $7b
+PB_RTSOFF = $79
+DDR_LINE  = $02
+DDR_DTR   = $06
+UP_CTSW   = 3           ; jiffies CTS may hold a byte back (CCGMS: 50 ms)
+UP_RXWAIT = 4           ; jiffies a byte may take to come in: the clock is stuck
+UP_DTRJ   = 30          ; jiffies DTR stays low to hang up
 HOLDJ     = 3           ; jiffies a hold lasts after the last bus step
 LBMAX     = 79
 TXMASK    = $7f         ; the send ring: 128 bytes
@@ -65,12 +85,27 @@ TXNEED    = 8           ; room one translated byte may need (ESC [ 2 5 ; 4 0 H)
 ; LOWDATA ($02A7-$02FF): variables (copied at boot: all start at 0)
 .segment "LOWDATA"
 tty_on:   .byte 0       ; bit 7: a card was found at boot, bit 6: a modem answered AT,
-                        ; bit 5: an ANSI terminal answered ESC [ 5 n
+                        ; bit 5: an ANSI terminal answered ESC [ 5 n,
+                        ; bit 4: UP9600, bit 3: the modem is an Ultimate's,
+                        ; bit 2: the Ultimate's command interface is on (U64
+                        ; build, main.s uci_probe)
 tty_st:   .byte 0       ; ACIA status, as the NMI hook read it
 hold_cnt: .byte 0       ; jiffies left of a disk hold (0 = none)
 fg_tty:   .byte 0       ; the terminal sigint_fg / sigtstp_fg act on
+.ifdef UP9600
+up_rx:    .byte 0       ; a byte is coming in (the bit clock runs, FLAG is off)
+up_held:  .byte 0       ; the receiver is off for the disk (up_hold)
+up_drop:  .byte 0       ; RTS off as soon as the byte coming in has ended
+.else
 t_busy:   .byte 0       ; tty_nmi is serving the chip (an NMI may come inside)
 t_again:  .byte 0       ; an NMI came meanwhile: its status read let the line go
+.endif
+.ifdef U64
+uci_pid:  .byte 0       ; the process using UCI, 0: none (lib/ucinet.s)
+uci_sock: .byte 0       ; its socket + 1, 0: none
+.assert uci_pid = UCI_PID, lderror, "uci_pid moved: change UCI_PID in breadbin.inc"
+.assert uci_sock = UCI_SOCK, lderror, "uci_sock moved: change UCI_SOCK in breadbin.inc"
+.endif
 
 ; tty_of: X = process slot -> A = its terminal (0 console, 1 serial; Z set
 ; for 0): its stdin's, else its parent's, up to init (the console). Orphans
@@ -144,6 +179,7 @@ tty_rdhook:
 ; tty_nmihook: first thing in nmi_handler (A and X pushed). Serves the ACIA
 ; and returns from the NMI itself; or returns to the RESTORE code.
 tty_nmihook:
+.ifndef UP9600              ; (UP9600: only RESTORE comes here, from up_nmi)
         bit tty_on
         bpl @rst
         lda ACIA_ST         ; reading it releases the chip's line
@@ -152,17 +188,21 @@ tty_nmihook:
         bne @done           ; status read cleared the bit), not RESTORE
         lda hold_cnt        ; just put on hold for the disk: a late ACIA
         bne @done           ; NMI, not RESTORE
+.endif
 @rst:   ldx cur             ; RESTORE while a serial-line process runs: not
         cpx #$ff            ; that one: the console's job, at the next IRQ
         beq @r
         jsr tty_of          ; keeps Y (the handler doesn't save it)
         beq @r
+.ifndef UP9600
         lda #$7f            ; (CIA 2 NMIs off and acknowledged, as RESTORE does)
         sta $dd0d
         lda $dd0d
+.endif
         lda #1
         sta restore_pending
         bne @done
+.ifndef UP9600
 @acia:  sta tty_st
         lda $01
         pha
@@ -171,6 +211,7 @@ tty_nmihook:
         jsr tty_nmi
         pla
         sta $01
+.endif
 @done:  pla                 ; our return address
         pla
         pla                 ; the handler's X and A
@@ -178,6 +219,112 @@ tty_nmihook:
         pla
         rti
 @r:     rts
+
+.ifdef UP9600
+.export up_icr
+; up_icr: the IRQ's `lda $dc0d`. CIA 1 interrupts for the jiffy (timer B)
+; and when the shift register has sent 8 bits. Returns only for a jiffy.
+; The 6526 loses timer B's flag when the ICR is read in the cycle before it
+; runs out (iec.s, ie_tick), and the send interrupt comes at any time: so
+; wait out timer B's last cycles first.
+up_icr: lda $dc07
+        bne @rd
+        lda $dc06
+        cmp #24
+        bcc up_icr
+@rd:    lda $dc0d
+        pha
+        and #$08            ; SDR: 8 bits have gone out
+        beq @j
+        lda #<up_txirq
+        ldx #>up_txirq
+        jsr tcall
+@j:     pla
+        and #$02            ; timer B
+        bne @r
+        pla                 ; no jiffy: leave the IRQ
+        pla
+        dec in_irq
+        jmp $ea81
+@r:     rts
+
+; ---------------------------------------------------------------------
+; LOWNMI ($0200-$0276: BASIC's input buffer, and the KERNAL's table of open
+; files, which Breadbin never opens any of)
+.segment "LOWNMI"
+
+; up_nmi: the NMI vector ($0318, and $FFFA for while the ROM is out), set by
+; up_init. Three things come here: a start bit (FLAG), 8 bits in (SDR) and
+; RESTORE (no CIA 2 source). The bit clock is started before anything else:
+; from the edge to the write are 23 cycles with the ROM in (7 NMI entry,
+; 7 in the ROM, 9 here) and 16 without, plus what is left of the instruction
+; that was running (up to 7) and perhaps a badline (43). up_first takes 45
+; of these off 1.5 bits, so every bit is sampled near its middle.
+; For the other two the start does no harm: they stop the clock again
+; before it runs out (over 100 cycles).
+up_nmi: pha
+        lda #$13            ; load, start, PB7
+        sta $dd0f
+        lda $dd0d           ; which one (and acknowledged)
+        bpl up_nrst
+        and #$08
+        bne up_nbyt
+up_b0   = * + 1             ; a start bit: the first sample comes 1.5 bits
+        lda #0              ; after its edge (up_first is loaded), the others
+        sta $dd06           ; a bit apart: the latch for those (up_speed
+up_b1   = * + 1             ; writes them here)
+        lda #0
+        sta $dd07
+        lda #$10            ; FLAG off, it follows the data too
+        sta $dd0d
+        sta up_rx
+        pla
+        rti
+up_nbyt:
+        lda #$92            ; stop the clock
+        sta $dd0f
+        lda up_drop         ; RTS off goes here, as early as can be: between
+        beq @on             ; two bytes, never inside one (VICE drops a byte
+        lda #PB_RTSOFF      ; that RTS cuts, and has the next one ~100 cycles
+        sta CIA2_PB         ; after this NMI)
+@on:    txa
+        pha
+        lda $01
+        pha
+        lda #MAP_RAM
+        sta $01
+        jsr up_byte
+        pla
+        sta $01
+        pla
+        tax
+        pla
+        rti
+up_nrst:
+        lda up_rx           ; RESTORE in the middle of a byte: let the clock
+        bne @go             ; run (the byte is spoilt, but it ends)
+        lda #$92
+        sta $dd0f
+@go:    pla
+        jmp nmi_handler
+
+; up_hold0: from tty_hold, the first time: up_hold, keeping X, Y and carry
+up_hold0:
+        txa
+        pha
+        tya
+        pha
+        lda #<up_hold
+        ldx #>up_hold
+        jsr tcall
+        pla
+        tay
+        pla
+        tax
+        rts
+
+.segment "LOWCODE"
+.endif
 
 ; tty_sigchk: in sigint_fg's loop, in place of its `lda p_state,x`: a
 ; process of another terminal looks free there, so it is passed over.
@@ -267,17 +414,16 @@ tty_cmhook:
         sec
         rts
 @tty:   pla
-        and #3              ; 0 cooked, 1 raw, 2 binary (tty_mode)
+        and #$7f            ; a mode, or a line operation (tty_mode)
         tay
         pla
         pla
         lda #<tty_mode
         ldx #>tty_mode
-        jsr tcall           ; A = 0, or an error (Z from tcall)
-        clc
-        beq @r
-        sec
-@r:     rts
+        jsr tcall           ; A = a value, or an error + $80
+        cmp #$80
+        and #$7f
+        rts
 @no:    pla
         rts
 
@@ -311,8 +457,15 @@ tty_hold:
         pha
         lda #HOLDJ
         sta hold_cnt        ; first: the NMI must not turn it back on
+.ifdef UP9600
+        lda up_held         ; already off?
+        bne @h
+        jsr up_hold0        ; RTS off, the last bytes in, receiver off
+@h:
+.else
         lda #CMD_HOLD
         sta ACIA_CMD
+.endif
         pla
 @r:     rts
 
@@ -349,6 +502,10 @@ tty_read:
 ; boot
 .import __LOWCODE_LOAD__, __LOWCODE_RUN__, __LOWCODE_SIZE__
 .import __LOWDATA_LOAD__, __LOWDATA_RUN__, __LOWDATA_SIZE__
+.ifdef UP9600
+.import __LOWNMI_LOAD__, __LOWNMI_RUN__, __LOWNMI_SIZE__
+.import nmi_handler, ie_tick
+.endif
 .segment "INIT"
 
 ; tty_boot: before the NMI vector is set: copy the hooks down
@@ -363,11 +520,21 @@ tty_boot:
         sta __LOWDATA_RUN__-1,x
         dex
         bne @d
+.ifdef UP9600
+        ldx #<__LOWNMI_SIZE__
+@n:     lda __LOWNMI_LOAD__-1,x
+        sta __LOWNMI_RUN__-1,x
+        dex
+        bne @n
+.endif
         rts
 
 ; tty_init: find the card (after blk_init: not with GeoRAM, which has its
 ; window at $DE00 too)
 tty_init:
+.ifdef UP9600
+        jmp up_init         ; the userport build never touches the ACIA
+.endif
         lda ram_type
         cmp #2
         beq @no
@@ -387,7 +554,7 @@ tty_init:
         bne @no             ; plain RAM (or nothing) would still read $02
         lda #CTL_SPEED
         sta ACIA_CTL
-        jsr modem_probe     ; A = $80, $a0 ANSI terminal, $c0 modem
+        jsr modem_probe     ; A = $80, $a0 ANSI terminal, $c0 modem, $c8 Ultimate
         sta mp_b
         php
         sei
@@ -402,9 +569,11 @@ tty_init:
         sta tty_st          ; lines as they are now (bit 5 DCD, bit 6 DSR, 1 = off)
         and #$20
         sta t_dcd
+        lda #SPD_BOOT
+        sta t_spd
         lda mp_b
-        cmp #$c0
-        beq @un             ; a modem: DCD is its call state, never a hangup
+        and #$40
+        bne @un             ; a modem: DCD is its call state, never a hangup
         lda t_dcd
         bne @un             ; DCD off or not wired (3-wire cable, floating
         lda #1              ; input): never trust it. Asserted at boot: the
@@ -415,7 +584,8 @@ tty_init:
         lda #CMD_IDLE
         sta ACIA_CMD
         lda mp_b
-        sta tty_on          ; bit 7 card, 6 modem (no login there), 5 ANSI terminal
+        sta tty_on          ; bit 7 card, 6 modem (no login there), 5 ANSI terminal,
+                            ; 3 an Ultimate's modem
 @no:    rts
 
 ; modem_probe: what is at the far end of the line? Polled, with the chip's
@@ -432,10 +602,13 @@ tty_init:
 ;     serial port). AT is then not sent, so it never shows on its screen.
 ;  2. CR A T CR: OK = a Hayes modem (tcpser, a WiFi modem, wifitcpser). The
 ;     first CR ends the line the modem got from step 1 (it answers ERROR).
+;  3. ATI, to a modem: the one in an Ultimate 64 or Ultimate-II says
+;     ULTIMATE-II MODEM ... It takes no quotes around a number, has no TLS
+;     and no command for its address (fetch, lmb, ipaddr look at bit 3).
 ; Silent: $80, a plain card (a dumb terminal or nothing: login starts as before).
 ; Every wait is bounded, also when the chip never takes a byte (TDRE stays
 ; clear) or bytes keep coming. Stale and trailing bytes are dropped.
-; Out: A = $80 plain card, $a0 ANSI terminal, $c0 modem.
+; Out: A = $80 plain card, $a0 ANSI terminal, $c0 modem, $c8 an Ultimate's.
 modem_probe:
         lda #$0b            ; DTR on, receive IRQ off
         sta ACIA_CMD
@@ -472,7 +645,17 @@ modem_probe:
         jsr mp_wait
         bcs @plain
         jsr mp_flush        ; the CR LF after OK
-        lda #$c0            ; a modem answered
+        ldx #q_ati - mp_str
+        jsr mp_send
+        bcs @modem
+        jsr mp_ult
+        php
+        jsr mp_flush        ; the rest of the answer
+        plp
+        bcs @modem
+        lda #$c8            ; an Ultimate's modem
+        rts
+@modem: lda #$c0            ; a modem answered
         rts
 @plain: lda #$80
         rts
@@ -549,10 +732,40 @@ mp_wait:
 @yes:   clc
         rts
 
+; mp_ult: as mp_wait, for q_ult. C clear when it came.
+mp_ult: lda #0
+        sta mp_c            ; letters of it seen so far
+        tay
+        ldx mp_n
+@w:     lda ACIA_ST
+        and #$08            ; RDRF
+        beq @t
+        lda ACIA_DATA
+        stx mp_1
+        ldx mp_c
+        cmp q_ult,x
+        beq @m
+        ldx #$ff            ; another letter: from the start again
+@m:     inx
+        stx mp_c
+        lda q_ult,x
+        beq @yes
+        ldx mp_1
+@t:     dey
+        bne @w
+        dex
+        bne @w
+        sec
+        rts
+@yes:   clc
+        rts
+
 ; the probes, as ASCII bytes (no PETSCII translation)
 mp_str:
 q_dsr:  .byte $1b, $5b, $35, $6e, 0         ; ESC [ 5 n
 q_at:   .byte 13, $41, $54, 13, 0           ; CR A T CR
+q_ati:  .byte $41, $54, $49, 13, 0       ; A T I CR
+q_ult:  .byte $55, $4c, $54, $49, $4d, $41, $54, $45, 0   ; ULTIMATE
 ; scratch (RAM in INIT): mp_b the previous byte read (tty_init keeps the
 ; result there), mp_c a counter, mp_1/mp_2 the pair looked for
 mp_b:   .byte 0
@@ -560,6 +773,98 @@ mp_n:   .byte 0
 mp_c:   .byte 0
 mp_1:   .byte 0
 mp_2:   .byte 0
+
+.ifdef UP9600
+; the UP9600 bit times, in CIA cycles: round(clock / rate) - 1
+
+; up_init: tty_init of the UP9600 build (docs/design-userport.md). Finds
+; the interface with Dallmann's probe, which needs nothing at the far end:
+; with PB7 an output, eight pulses on it clock eight bits into CIA 2's
+; shift register only if the L-6 bridge feeds PB7 to CNT2, and only then
+; its flag comes on. No flag: no interface, tty_on stays 0 (ENODEV).
+; Found: the CIAs are set up for 9600 baud, the line is a modem by
+; construction (a WiFi SIXFOUR card: docs/design-up9600-modem.md), and
+; tty_on = $D0 (card, modem, UP9600).
+up_init:
+        php
+        sei
+        lda #$7f            ; CIA 2: no NMIs while probing
+        sta $dd0d
+        lda #0              ; timer B stopped, PB7 a plain port bit
+        sta $dd0f
+        lda $dd0e           ; the SDR an input (CRA bit 6; keep the rest,
+        and #$bf            ; timer A is the bus timeout's)
+        and #$ef            ; (no force load)
+        sta $dd0e
+        lda #$ff
+        sta $dd01           ; PB7 high, then an output
+        lda #$80
+        sta $dd03
+        lda $dd0d           ; drop any old flag
+        ldx #8
+@t:     lda #$7f            ; PB7 low ...
+        sta $dd01
+        lda #$ff            ; ... and high: a rising edge on CNT2 (if the
+        sta $dd01           ; bridge is there) shifts a bit in
+        dex
+        bne @t
+        lda $dd0d
+        and #$08            ; SDR full
+        bne @found
+        lda #0              ; nothing: port B all inputs again (as IOINIT)
+        sta $dd03
+        plp
+        rts
+
+@found: lda #PB_RTSON       ; port B: only RTS (PB1) is an output; PB7 is
+        sta CIA2_PB         ; timer B's from now on (PBON)
+        lda #DDR_LINE
+        sta CIA2_DDRB
+        lda #MAP_RAM        ; TTYBSS is under the ROM: clear its variables,
+        sta $01             ; build up_rev
+        lda #0
+        ldx #tty_end - rx_head - 1
+@z:     sta rx_head,x
+        dex
+        bpl @z
+        ldx #127
+@rv:    txa
+        ldy #8
+@b:     lsr a               ; bit 0 first out ...
+        rol mp_b            ; ... ends in bit 7
+        dey
+        bne @b
+        lda mp_b
+        sta up_rev,x
+        dex
+        bpl @rv
+        lda #SPD_BOOT       ; the bit clocks' latches
+        jsr up_speed
+        lda #$92            ; CIA 2 timer B, receive: stopped until a start bit
+        sta $dd0f           ; comes, loaded, PB7 shows it
+        lda #$51            ; CIA 1 timer A, send: running; its IRQ stays off
+        sta $dc0e           ; (iec_init), SP1 an output
+        lda #$ff            ; SP1 idles at 1 (eight 1 bits: the line stays
+        sta $dc0c           ; marking)
+        lda $dd0d           ; drop the probe's flag
+        lda #MAP_KERNAL
+        sta $01
+        lda #$d0            ; card, modem (no login on the raw line), UP9600
+        sta tty_on
+        lda #<up_nmi        ; the NMI vectors, ROM in and out (the write to
+        sta $0318           ; $FFFA goes to the RAM under the ROM)
+        sta $fffa
+        lda #>up_nmi
+        sta $0319
+        sta $fffb
+        lda #$88            ; CIA 1: an IRQ for every 8 bits sent
+        sta $dc0d
+        lda $dd0d
+        lda #$98            ; CIA 2: NMIs for a start bit and 8 bits in
+        sta $dd0d
+        plp
+        rts
+.endif
 
 ; ---------------------------------------------------------------------
 ; under the KERNAL ROM
@@ -595,10 +900,39 @@ tf_stp:   .res 1
 tf_hup:   .res 1
 t_px:     .res 1
 t_thr:    .res 1        ; 1: RTS is off, the receive ring is too full
+t_spd:    .res 1        ; the speed: 0 = 300 ... 5 = 9600 (conmode)
+.ifdef UP9600
+up_tx:    .res 1        ; a byte is going out
+up_t0:    .res 2        ; timer B when up_age last looked
+up_now:   .res 2        ; (up_age, up_shr)
+up_lt:    .res 1        ; 1: that was in hw_tick, so a jiffy ends before the next
+up_el:    .res 2        ; cycles since it was given to the chip
+up_rem:   .res 2        ; cycles until it is out
+up_q:     .res 1        ; up_hold's waits: 1 at 9600, 2 at 4800 ... 32 at 300
+up_qc:    .res 1
+up_bit:   .res 2        ; by speed (up_speed): cycles of a bit
+up_first: .res 2        ; the latch for the first sample
+up_lim:   .res 2        ; cycles a byte takes to go out
+up_win:   .res 2        ; a send flag this near to that is the second one
+up_j:     .res 2        ; cycles of a jiffy
+up_b300:  .res 2        ; (up_speed) a bit at 300 baud
+up_ct:    .res 1        ; jiffies CTS has held a byte back
+up_rxw:   .res 1        ; jiffies since the byte coming in should have ended
+up_dtr:   .res 1        ; jiffies left of a hang-up (DTR low)
+up_nc:    .res 1        ; how much of up_ncs has come in
+up_iac:   .res 1        ; telnet: bytes of a command still to come (rx_put)
+t_call:   .res 1        ; a call is up: the pid of its session (conmode), or 0
+.endif
 tty_end:
+.ifdef UP9600
+up_rev:   .res 128      ; bit order reversed: up_rev[i] = i, bits 7..0 as 0..7
+                        ; (i < 128; built by tty_init). The CIA shift
+                        ; registers move the MSB first, RS-232 the LSB
+.endif
 
 .segment "HICODE"
 
+.ifndef UP9600
 ; tty_nmi: from tty_nmihook, ROM out, A and X saved (not Y), tty_st = the
 ; status it read (bit 7 set). Serve the chip until it lets go of the line:
 ; the NMI input reacts to an edge, so an interrupt that comes while we are
@@ -627,39 +961,7 @@ tty_nmi:
         and #$08            ; a byte came in
         beq @tx
         lda ACIA_DATA
-        ldx t_raw
-        cpx #2
-        bcs @put            ; binary: every byte is data, CTRL-C too
-        cmp #$03            ; CTRL-C: SIGINT, never queued
-        bne @nc
-        sta tf_int
-        bne @tx
-@nc:    cmp #$1a            ; CTRL-Z: SIGTSTP, unless a raw reader wants it
-        bne @put
-        ldx t_raw
-        bne @put
-        sta tf_stp
-        bne @tx
-@put:   ldx rx_head
-        sta rx_buf,x
-        inx
-        txa
-        cmp rx_tail
-        beq @tx             ; full: the byte is lost
-        sta rx_head
-        sec                 ; RXSTOP bytes in it: RTS off (a disk hold has
-        sbc rx_tail         ; it off already; its end asks t_cmd)
-        cmp #RXSTOP
-        bcc @w
-        ldx t_thr
-        bne @w
-        inc t_thr
-        ldx hold_cnt
-        bne @w
-        ldx #CMD_THR
-        stx ACIA_CMD
-@w:     lda #1
-        sta tf_wake
+        jsr rx_put
 @tx:    lda tty_st
         and #$10            ; ready for the next byte to send
         beq @dcd
@@ -703,27 +1005,594 @@ tty_nmi:
         jmp @first
 @end:   rts
 
+; ---- the 6551: what the shared code below asks of the line hardware ----
+; (the UP9600 build has its own hw_* routines: docs/design-userport.md)
+
+; hw_cmd: the command register as t_cmd says (RTS, transmit interrupt).
+; Not during a disk hold (the callers check hold_cnt). Keeps X and Y.
+hw_cmd: jsr t_cmd
+        sta ACIA_CMD
+        rts
+
+; hw_rtsoff: from rx_put (in the NMI): the receive ring is too full
+hw_rtsoff:
+        ldx #CMD_THR
+        stx ACIA_CMD
+        rts
+
+; hw_release: a disk hold has just ended
+hw_release:
+        jsr hw_cmd
+        jmp tty_nmi         ; a byte that came during the hold waits in the
+                            ; chip, and turning the receive interrupt on
+                            ; raises none: take it now, or the next byte
+                            ; overruns it
+
+; hw_tick: every jiffy, from tty_tick
+hw_tick:
+        lda t_thr           ; RTS off, so no transmit interrupt: a byte to
+        beq @r              ; send goes from here, one a jiffy (tty_nmi
+        lda hold_cnt        ; sends when the chip is ready, and serves
+        bne @r              ; anything else the chip has)
+        lda tx_head
+        cmp tx_tail
+        beq @r
+        jmp tty_nmi
+@r:     rts
+
+.else
+; ---- the UP9600: the same hw_* calls (docs/design-userport.md) ----
+
+; up_byte: from up_nmi: 8 bits are in, the bit clock has stopped. The next
+; start bit is 1.3 bits away at the earliest (~135 cycles), and its NMI may
+; come inside this: it only starts the clock.
+up_byte:
+        bit CIA2_PB         ; for VICE only: see PB_RTSON
+        jsr up_idle
+        lda #0
+        sta up_rx
+        sta up_rxw
+        lda up_held         ; (being held for the disk: no more bytes)
+        bne @k
+        lda #$90            ; FLAG on again
+        sta $dd0d
+@k:     lda $dd0c           ; bit 0 came first: it is in bit 7
+        cmp #$80
+        and #$7f
+        tax
+        lda up_rev,x
+        adc #0              ; bit 7 (the carry) is bit 0
+        jmp rx_put
+
+; up_idle: the receive clock is stopped: its latch for the next start bit
+up_idle:
+        lda up_first
+        sta $dd06
+        lda up_first+1
+        sta $dd07
+        rts
+
+; up_hold: from tty_hold: a disk transfer is about to start. RTS off, then
+; take what the other side still sends (it needs a moment to stop: what
+; comes later is lost) until the line has been quiet for ~1.5 bytes, at
+; most 8 bytes; then no more start bits. A byte going out needs nothing:
+; both its halves are in CIA 1, which finishes it alone.
+up_hold:
+        ldy #8
+        sty up_drop         ; a byte is coming in: RTS off at its end
+        ldx #25             ; none? One right after another would start
+@s:     lda up_rx           ; within ~100 cycles: wait 250
+        bne @b
+        dex
+        bne @s
+        lda #PB_RTSOFF      ; none: now
+        sta CIA2_PB
+@q:     lda up_q
+        sta up_qc
+@q1:    jsr ie_tick         ; (50 ms at 300 baud: the clock keeps time)
+        ldx #145            ; 11 cycles each
+@w:     lda up_rx
+        bne @b
+        dex
+        bne @w
+        dec up_qc
+        bne @q1
+@mask:  lda #1              ; first: up_byte must not turn FLAG on again
+        sta up_held
+        lda #$10
+        sta $dd0d
+        lda up_rx           ; one that began just before that
+        beq @r
+@b:     lda up_q            ; wait for its end (1 byte is ~1000 cycles at
+        sta up_qc           ; 9600, this up to 3800)
+@b1:    jsr ie_tick
+        ldx #0
+@bw:    lda up_rx
+        beq @bd
+        nop
+        nop
+        dex
+        bne @bw
+        dec up_qc
+        bne @b1
+        jsr up_sync         ; it never ends
+        jmp @mask
+@bd:    lda up_held
+        bne @r
+        dey
+        bne @q
+        beq @mask
+@r:     rts
+
+; up_sync: the receiver lost count of its bits: clock the shift register by
+; hand (PB7, as up_init's probe) until it is full, so that the next byte
+; starts at bit 0. Leaves RTS off and the NMIs on.
+up_sync:
+        lda #$18
+        sta $dd0d
+        lda #PB_RTSOFF      ; (PB7 low)
+        sta CIA2_PB
+        lda #0
+        sta $dd0f
+        lda CIA2_DDRB
+        ora #$80
+        sta CIA2_DDRB
+        lda $dd0d
+        ldx #9
+@p:     lda #PB_RTSOFF
+        sta CIA2_PB
+        lda #PB_RTSOFF | $80
+        sta CIA2_PB
+        nop                 ; (the flag comes a few cycles after the edge)
+        nop
+        nop
+        nop
+        lda $dd0d
+        and #$08
+        bne @ok
+        dex
+        bne @p
+@ok:    lda #$92
+        sta $dd0f
+        lda CIA2_DDRB
+        and #$7f
+        sta CIA2_DDRB
+        jsr up_idle
+        lda #0
+        sta up_rx
+        sta up_rxw
+        lda $dd0d
+        lda #$98
+        sta $dd0d
+        rts
+
+; up_txirq: from up_icr: 8 bits have gone out, and the second half of the
+; byte is next, or that was it. The two flags can come as one (the IRQ off
+; for half a byte; VICE 3.9 raises the first one late), so they are not
+; counted: up_age says how long ago the byte was given to the chip. The
+; next one must not be given to it before this one is out: its two writes
+; would fall on the second half that still waits.
+up_txirq:
+        lda up_tx
+        beq @r
+        lda #0
+        sta up_lt
+        jsr up_age
+        bcs @out
+        tax                 ; up_rem+1
+        bne @far
+        lda up_rem          ; less than 256 cycles to go: wait for them
+        sec                 ; (always so for the second flag at 9600, 4800)
+@w:     sbc #5              ; 5 cycles
+        bcs @w
+@out:   lda #0
+        sta up_tx           ; and on to the next byte:
+        beq up_kick
+@far:   lda up_rem          ; slower: the second flag comes up to a bit
+        cmp up_win          ; before the time is up. Don't wait that long:
+        lda up_rem+1        ; the first one can't be late by seven bits
+        sbc up_win+1
+        bcc @out
+@r:     rts
+
+; up_age: how long has the byte been going out? Carry set: it is out; clear:
+; up_rem = cycles to go (A = its high byte). Time is read off the jiffy's
+; timer and added up, so this must run once a jiffy (hw_tick does, and says
+; so in up_lt); if a jiffy is missed the byte only seems younger than it is.
+up_age: jsr up_tb
+        stx up_now
+        sta up_now+1
+        lda up_t0           ; (it counts down)
+        sec
+        sbc up_now
+        tax
+        lda up_t0+1
+        sbc up_now+1
+        tay
+        bcc @j              ; a jiffy ended in between
+        lda up_lt
+        beq @e
+        clc                 ; from one tick to the next: one did, too, only
+@j:     txa                 ; this tick runs a little later than the last
+        adc up_j
+        tax
+        tya
+        adc up_j+1
+        tay
+@e:     lda up_now
+        sta up_t0
+        lda up_now+1
+        sta up_t0+1
+        txa
+        clc
+        adc up_el
+        sta up_el
+        tya
+        adc up_el+1
+        sta up_el+1
+        bcs @r
+        lda up_lim
+        sbc up_el           ; (carry clear: one less)
+        sta up_rem
+        lda up_lim+1
+        sbc up_el+1
+        sta up_rem+1
+        bcc @o
+        clc
+@r:     rts
+@o:     sec
+        rts
+
+; up_kick: send the next byte, if there is one, none is going out, no disk
+; hold is on and CTS lets us. Keeps Y.
+up_kick:
+        lda up_tx
+        ora hold_cnt
+        bne up_r
+        ldx tx_tail
+        cpx tx_head
+        beq up_r
+        bit CIA2_PB         ; V = PB6, CTS
+        bvc up_r            ; (hw_tick tries again)
+
+; up_send: X = tx_tail: send that byte. The shift register sends the MSB
+; first, so as 16 bits: 0 (the start bit), bits 0-6; bit 7, seven 1s (the
+; stop bit and idle). The second half waits in CIA 1 until the first is out;
+; the 14 cycles between the writes are Dallmann's.
+up_send:
+        lda #0
+        sta up_ct
+        sta up_el
+        sta up_el+1
+        sta up_lt
+        lda #1
+        sta up_tx
+        lda #1              ; a writer may be waiting for room
+        sta tf_wake
+        lda tx_buf,x
+        pha
+        inx
+        txa
+        and #TXMASK
+        sta tx_tail
+        pla
+        pha
+        and #$7f
+        tax
+        lda up_rev,x
+        lsr a
+        sta $dc0c
+        pla
+        ora #$7f
+        nop
+        nop
+        sta $dc0c
+        jsr up_tb
+        stx up_t0
+        sta up_t0+1
+up_r:   rts
+
+; up_tb: CIA 1 timer B: X = low, A = high
+up_tb:  lda $dc07
+        ldx $dc06
+        cmp $dc07
+        bne up_tb
+        rts
+
+; hw_cmd: RTS as t_thr says, and send if there is something to. Not during a
+; disk hold (the callers check hold_cnt). Off is left to up_nmi: at the end
+; of a byte, never inside one. Keeps Y.
+hw_cmd: lda #0              ; (in this order: the NMI may set t_thr and
+        sta up_drop         ; up_drop at any point)
+        lda t_thr
+        bne @off
+        lda #PB_RTSON
+        sta CIA2_PB
+        jmp up_kick
+@off:   lda #1
+        sta up_drop
+        jmp up_kick
+
+; hw_rtsoff: from rx_put (in the NMI): the receive ring is too full: RTS
+; goes off as the next byte ends (up_nmi); the ring has room for it
+hw_rtsoff:
+        inc up_drop
+        rts
+
+; hw_release: a disk hold has just ended. (A byte that was going out when it
+; began may still be: at 300 baud it takes longer than a hold. hw_tick
+; knows, with no flag.)
+hw_release:
+        lda #0
+        sta up_drop
+        sta up_held
+        lda $dd0d           ; old edges
+        lda #$90
+        sta $dd0d
+        jmp hw_cmd
+
+; hw_tick: every jiffy, from tty_tick: the end of a hang-up, and what the
+; interrupts can't do: a lost flag, a byte that CTS held back
+hw_tick:
+        lda up_dtr
+        beq @h
+        dec up_dtr
+        bne @h
+        lda #DDR_LINE       ; DTR up again
+        sta CIA2_DDRB
+@h:     lda up_tx           ; a send flag that got lost
+        beq @o
+        jsr up_age
+        lda #1
+        sta up_lt
+        bcc @o
+        lda #0
+        sta up_tx
+@o:     lda hold_cnt
+        bne up_r2
+        lda up_rx
+        beq @t
+        inc up_rxw          ; (up_byte clears it)
+        lda up_rxw
+        cmp #UP_RXWAIT
+        bcc @t
+        jsr up_sync
+        jsr hw_cmd
+@t:     lda up_tx
+        bne up_r2
+@idle:  ldx tx_tail
+        cpx tx_head
+        beq @r
+        bit CIA2_PB
+        bvs @go
+        inc up_ct           ; CTS off: after 50 ms send it anyway, as CCGMS
+        lda up_ct
+        cmp #UP_CTSW
+        bcc @r
+@go:    jmp up_send
+@r:
+up_r2:  rts
+
+; up_speed: A = the speed code (checked): the latches and the waits for it.
+; Everything comes from one number, as in CCGMS: the cycles of a bit at 300
+; baud, halved for each step (rounded at the end).
+up_speed:
+        sta t_spd
+        ldx #<3284          ; PAL
+        ldy #>3284
+        lda $02a6
+        bne @p
+        ldx #<3409          ; NTSC
+        ldy #>3409
+@p:     stx up_b300
+        sty up_b300+1
+        lsr a               ; the jiffy's length (iec_init's latch + 1)
+        ldx #$26
+        ldy #$40
+        bcs @j
+        ldx #$96
+        ldy #$42
+@j:     stx up_j
+        sty up_j+1
+        ldy t_spd           ; half a bit: the send clock (the SDR shifts out
+        iny                 ; a bit every second underflow)
+        jsr up_shr
+        jsr up_dec
+        lda up_now
+        sta $dc04
+        lda up_now+1
+        sta $dc05
+        ldy t_spd
+        jsr up_shr
+        lda up_now
+        sta up_bit
+        lda up_now+1
+        sta up_bit+1
+        lsr a               ; the first sample: 1.5 bits less the NMI's way
+        sta up_first+1
+        lda up_bit
+        ror a
+        clc
+        adc up_bit
+        sta up_first
+        lda up_first+1
+        adc up_bit+1
+        sta up_first+1
+        lda up_first
+        sec
+        sbc #46
+        sta up_first
+        bcs @f
+        dec up_first+1
+@f:     jsr up_idle
+        jsr up_dec          ; the other samples: the NMI writes these
+        lda up_now
+        sta up_b0
+        lda up_now+1
+        sta up_b1
+        lda up_bit+1        ; a byte is out 16.5 bits after up_send at the
+        lsr a               ; latest (two halves, and up to half a bit until
+        sta up_lim+1        ; the clock's next edge), and 16 cycles for luck:
+        lda up_bit          ; bit / 2 + 16 ...
+        ror a
+        clc
+        adc #16
+        sta up_lim
+        bcc @l
+        inc up_lim+1
+@l:     ldx #16             ; ... + 16 bits
+@a:     lda up_lim
+        clc
+        adc up_bit
+        sta up_lim
+        lda up_lim+1
+        adc up_bit+1
+        sta up_lim+1
+        dex
+        bne @a
+        lda up_bit          ; up_win: 1.25 bits + 16
+        sta up_win
+        lda up_bit+1
+        lsr a
+        ror up_win
+        lsr a
+        ror up_win
+        sta up_win+1
+        lda up_win
+        clc
+        adc #16
+        bcc @w
+        inc up_win+1
+        clc
+@w:     adc up_bit
+        sta up_win
+        lda up_win+1
+        adc up_bit+1
+        sta up_win+1
+        lda #64             ; up_hold's waits: 2 ^ (5 - code)
+        ldy t_spd
+        iny
+@s:     lsr a
+        dey
+        bne @s
+        sta up_q
+        rts
+
+; up_shr: up_now = up_b300 / 2^Y, rounded
+up_shr: lda up_b300
+        sta up_now
+        lda up_b300+1
+        sta up_now+1
+        tya
+        beq @r
+@l:     lsr up_now+1
+        ror up_now
+        dey
+        bne @l
+        bcc @r
+        inc up_now
+        bne @r
+        inc up_now+1
+@r:     rts
+
+; up_dec: up_now - 1 (a timer with latch n runs n + 1 cycles)
+up_dec: lda up_now
+        bne @d
+        dec up_now+1
+@d:     dec up_now
+        rts
+
+; up_match: A = a byte that came in. The line has no carrier signal: the
+; modem's CR LF NO CARRIER is the end of the call. Keeps A.
+up_match:
+        ldx up_nc
+        cmp up_ncs,x
+        beq @m
+        ldx #0
+        cmp #13
+        bne @s
+@m:     inx
+        cpx #UP_NCLEN
+        bne @s
+        sta tf_hup          ; (A = 'R': not 0)
+        ldx #0
+@s:     stx up_nc
+        rts
+up_ncs: .byte 13, 10, $4e, $4f, $20, $43, $41, $52, $52, $49, $45, $52
+UP_NCLEN = * - up_ncs
+.endif
+
+; ---- shared by both line drivers ----
+
+; rx_put: A = a byte from the line (in the NMI, ROM out). CTRL-C and
+; CTRL-Z become flags, anything else goes into the receive ring, and at
+; RXSTOP bytes RTS goes off (a disk hold has it off already; its end asks
+; t_cmd). Clobbers A and X, keeps Y.
+rx_put: ldx t_raw
+        cpx #2
+        bcs @put            ; binary: every byte is data, CTRL-C too
+.ifdef UP9600
+        jsr up_match        ; NO CARRIER? Then tty_tick hangs up, and until it
+        ldx tf_hup          ; does, nothing more comes in (the call's length
+        bne @r              ; after the message)
+        ldx up_iac          ; what a caller's telnet says to mgetty's options
+        bne @iac            ; (RFC 854) is not typed: there is a $03 in it
+        cmp #$ff
+        beq @ff
+.endif
+        cmp #$03            ; CTRL-C: SIGINT, never queued
+        bne @nc
+        sta tf_int
+        rts
+@nc:    cmp #$1a            ; CTRL-Z: SIGTSTP, unless a raw reader wants it
+        bne @put
+        ldx t_raw
+        bne @put
+        sta tf_stp
+        rts
+@put:   ldx rx_head
+        sta rx_buf,x
+        inx
+        txa
+        cmp rx_tail
+        beq @r              ; full: the byte is lost
+        sta rx_head
+        sec                 ; RXSTOP bytes in it: RTS off
+        sbc rx_tail
+        cmp #RXSTOP
+        bcc @w
+        ldx t_thr
+        bne @w
+        inc t_thr
+        ldx hold_cnt
+        bne @w
+        jsr hw_rtsoff
+@w:     lda #1
+        sta tf_wake
+@r:     rts
+.ifdef UP9600
+@ff:    ldx #2              ; IAC: a command follows ...
+        bne @si
+@iac:   dex
+        beq @si             ; (that was the option)
+        cmp #$ff
+        beq @z
+        cmp #$fb            ; ... and after WILL, WONT, DO, DONT an option
+        bcs @si
+@z:     ldx #0
+@si:    stx up_iac
+        rts
+.endif
+
 ; tty_tick: every jiffy, from the IRQ (via tcall)
 tty_tick:
         lda hold_cnt        ; a disk hold ends 3 quiet jiffies after its last step
         beq @w
         dec hold_cnt
         bne @w
-        jsr t_cmd
-        sta ACIA_CMD
-        jsr tty_nmi         ; a byte that came during the hold waits in the
-                            ; chip, and turning the receive interrupt on
-                            ; raises none: take it now, or the next byte
-                            ; overruns it
-@w:     lda t_thr           ; RTS off, so no transmit interrupt: a byte to
-        beq @w2             ; send goes from here, one a jiffy (tty_nmi
-        lda hold_cnt        ; sends when the chip is ready, and serves
-        bne @w2             ; anything else the chip has)
-        lda tx_head
-        cmp tx_tail
-        beq @w2
-        jsr tty_nmi
-@w2:    lda tf_wake
+        jsr hw_release
+@w:     jsr hw_tick
+        lda tf_wake
         beq @s1
         lda #0
         sta tf_wake
@@ -750,6 +1619,7 @@ tty_tick:
         jmp hangup
 @r:     rts
 
+.ifndef UP9600
 ; t_cmd: A = the command register as things are now: RTS off while the
 ; receive ring is too full (then no transmit interrupt: the 6551 has no
 ; such setting), else the transmit interrupt on while there is something
@@ -765,6 +1635,7 @@ t_cmd:  lda t_thr
         rts
 @thr:   lda #CMD_THR
         rts
+.endif
 
 ; hangup: the carrier went: SIGHUP to every process of the serial line
 ; (init then starts a new login there), and forget what was typed
@@ -794,10 +1665,16 @@ hangup: ldx #MAXPROC-1
         sta lb_ready
         sta i_esc
         sta o_esc
+.ifdef UP9600
+        lda tx_tail         ; what was still to be sent would reach the modem
+        sta tx_head         ; as commands
+        lda #0
+        sta t_call
+        sta up_iac
+.endif
         lda hold_cnt
         bne @r
-        jsr t_cmd
-        sta ACIA_CMD
+        jsr hw_cmd
 @r:     rts
 
 ; tty_mode: Y = 0 cooked, 1 raw, 2 binary (conmode with stdin on the serial
@@ -805,8 +1682,24 @@ hangup: ldx #MAXPROC-1
 ; to CR LF) and a read returns all that is waiting: for a terminal program.
 ; In binary mode only the process that set it reads the line (tty_rd),
 ; and only it may change the mode while it lives: anyone else gets EBUSY
-; (screen's line can't be taken from it). Returns A = 0 or EBUSY.
+; (screen's line can't be taken from it).
+;
+; Y = $40 + ...: line operations, both builds. $40-$45: set the speed (300,
+; 600, 1200, 2400, 4800, 9600 baud); EAGAIN while there is something to send
+; (it would go out at the new one). $48: get: the speed code + the line's
+; kind * 16. $51-$53: set the kind: 1 plain, 2 an ANSI terminal, 3 a modem
+; (a UP9600 line is always a modem). $57 (UP9600): a call is up, and the
+; line this process's: until it ends or the call does, no process of the
+; console gets a mode or a speed there (EBUSY). Another process's binary mode: EBUSY,
+; except for get.
+; Returns A = 0 or a value, or an error + $80 (tty_cmhook sorts them).
+.ifndef UP9600
+ctl_tab:  .byte $15, $16, $17, $18, $1a, $1c   ; 8N1, on a SwiftLink's clock
+kind_tab: .byte $80, $a0, $c0
+.endif
 tty_mode:
+        cpy #$48
+        beq @get
         lda t_raw
         cmp #2
         bne @set
@@ -817,9 +1710,112 @@ tty_mode:
         jsr raw_alive       ; keeps Y; t_raw = 0 if the owner has gone
         lda t_raw
         beq @set
-        lda #EBUSY
+        lda #EBUSY | $80
         rts
-@set:   sty t_raw
+@get:   ldx #1              ; tty_on: bit 6 a modem, bit 5 an ANSI terminal
+        bit tty_on
+        bvc @g1
+        ldx #3
+        bne @g2
+@g1:    lda tty_on
+        and #$20
+        beq @g2
+        inx
+@g2:    txa
+        asl a
+        asl a
+        asl a
+        asl a
+        ora t_spd
+        rts
+@inval: lda #EINVAL | $80
+        rts
+@line:  tya
+        and #$3f
+        cmp #SPD_N
+        bcs @kind
+        tay                 ; the speed
+        lda tx_head
+        cmp tx_tail
+        bne @wait
+.ifdef UP9600
+        lda up_tx
+        bne @wait
+        tya
+        jsr up_speed
+.else
+        sty t_spd
+        lda ctl_tab,y
+        sta ACIA_CTL
+.endif
+        lda #0
+        rts
+@wait:  lda #EAGAIN | $80
+        rts
+@kind:
+.ifndef UP9600
+        sec
+        sbc #$11            ; 1-3
+        cmp #3
+        bcs @inval
+        tay
+        cpy #2
+        bne @k1
+        lda #0              ; a modem: losing DCD is not a hangup
+        sta t_darm
+@k1:    lda tty_on
+        and #$0c            ; (what modem it is and UCI: boot found out)
+        ora kind_tab,y
+        sta tty_on
+        lda #0
+        rts
+.else
+        cmp #CM_CALL & $3f  ; a call is up: the line is this process's
+        bne @inval          ; (login, then the shell: same pid) and its
+        ldx cur             ; children's
+        lda p_pid,x
+        sta t_call
+        lda #0
+        rts
+.endif
+@set:
+.ifdef UP9600
+        cpy #3              ; (hanging up is always possible)
+        beq @nocall
+        lda t_call
+        beq @nocall
+        jsr pid_alive
+        bcs @up
+        lda #0              ; that session has ended
+        sta t_call
+        beq @nocall
+@up:    ldx cur
+        jsr tty_of
+        bne @nocall         ; one of the caller's own programs
+        lda #EBUSY | $80
+        rts
+@nocall:
+.endif
+        cpy #$40
+        bcs @line
+.ifdef UP9600
+        cpy #4
+        bcs @inval
+        cpy #3              ; 3: hang up (DTR low for half a second); the mode
+        bne @md             ; stays
+        lda #UP_DTRJ
+        sta up_dtr
+        lda #DDR_DTR
+        sta CIA2_DDRB
+        lda #0
+        sta t_call
+        rts
+@md:
+.else
+        cpy #3
+        bcs @inval
+.endif
+        sty t_raw
         ldx cur
         lda p_pid,x
         sta t_rawpid
@@ -829,6 +1825,27 @@ tty_mode:
         sta lb_ready
         sta i_esc
         rts
+
+.ifdef UP9600
+; pid_alive: A = a pid -> carry set: it lives. Keeps A and Y
+pid_alive:
+        ldx #MAXPROC-1
+@l:     cmp p_pid,x
+        bne @n
+        pha
+        lda p_state,x
+        beq @d
+        cmp #PS_ZOMBIE
+        beq @d
+        pla
+        sec
+        rts
+@d:     pla
+@n:     dex
+        bpl @l
+        clc
+        rts
+.endif
 
 ; raw_alive: raw mode belongs to the process that set it: once that one
 ; has gone (exited or was killed in raw mode), the line is cooked again
@@ -863,8 +1880,7 @@ tty_rw: lda sb4
         beq @r
         lda hold_cnt
         bne @r              ; (tty_tick does it when the hold ends)
-        jsr t_cmd           ; (RTS off: tty_tick sends)
-        sta ACIA_CMD
+        jsr hw_cmd          ; (RTS off: tty_tick sends)
 @r:     pla
         rts
 
@@ -1011,8 +2027,7 @@ rx_get: ldx rx_tail
         sta t_thr
         lda hold_cnt
         bne @p              ; (the end of the hold asks t_cmd)
-        jsr t_cmd
-        sta ACIA_CMD
+        jsr hw_cmd
 @p:     pla
         clc
         rts
@@ -1020,7 +2035,8 @@ rx_get: ldx rx_tail
         rts
 
 ; in_map: A = byte from the line -> A = key as the console gives it
-; (RETURN K_RET, DEL K_DEL, ESC [ A-D cursor keys); carry set: drop it
+; (RETURN K_RET, DEL K_DEL, ESC [ A-D or ESC O A-D cursor keys); carry set:
+; drop it (a NUL: telnet sends RETURN as CR NUL)
 in_map: ldx i_esc
         bne @esc
         cmp #10
@@ -1031,6 +2047,8 @@ in_map: ldx i_esc
         beq @cr
         cmp #$1b
         beq @e1
+        tax
+        beq @drop
         cmp #$7f
         bne @k
         lda #K_DEL
@@ -1055,8 +2073,10 @@ in_map: ldx i_esc
         ldx #0
         stx i_esc
         cmp #'['
+        beq @csi
+        cmp #$4f            ; O: a terminal in application mode
         bne @drop           ; ESC and anything else: dropped
-        lda #2
+@csi:   lda #2
         sta i_esc
         sec
         rts

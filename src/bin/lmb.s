@@ -1,6 +1,11 @@
 ; lmb: a line mode browser, after CERN's Line Mode Browser (1991)
 ;
-;   lmb [http[s]://]<address>[/page]
+;   lmb [-p] [http[s]://]<address>[/page]
+;
+; With -p every page comes through the HTTP proxy in /etc/proxy, one line,
+; host:port (getproxy): lmb dials the proxy, never the site, and asks for
+; the whole address (GET https://host/page). The proxy does the TLS, so https
+; works on any modem. Without -p the file is not read.
 ;
 ; The network is the Hayes modem line on /dev/ttyS0, as for fetch: lmb
 ; dials ATDT"<address>:80" (ATDS"<address>:443" for https: the modem does
@@ -56,6 +61,11 @@
 ; in /tmp/lmb<pid>.bak, in records of 200 bytes: the first page (for H),
 ; then a ring of 32 to go back to. Both files are removed on exit.
 ;
+; The U64 disk's lmb (assembled with UCI) has no modem: the Ultimate opens
+; each TCP connection itself (ucinet.s, when the kernel found its command
+; interface at boot), a page ends when the server closes it, and a page is
+; left by closing it. No https without -p: no Ultimate firmware does TLS.
+;
 ; Exit codes: 0 done, 1 usage, no modem, line or file error, or the first
 ; page could not be loaded.
 ;
@@ -63,8 +73,13 @@
 
 .include "../../include/breadbin.inc"
 .import eprint, argn, perr
+.ifdef UCI
+.import uci_open, uci_read, uci_write, uci_close, uci_err
+UBUF   = 255            ; read at once from the Ultimate
+.endif
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
+PLAIN  = $18            ; bit 4 a WiFi SIXFOUR, bit 3 an Ultimate's
 TTY_ST = $02A8          ; the ACIA status, kept up to date by the NMI:
                         ; bit 5 DCD, bit 6 DSR (1 = off). lmb never reads
                         ; the chip itself: that would ack its NMI
@@ -154,6 +169,30 @@ start:  lda #$ff
         sta ptr
         stx ptr+1
         ldy #0
+        sty phlen
+        lda (ptr),y         ; -p: through the proxy
+        cmp #'-'
+        bne @cp
+        iny
+        lda (ptr),y
+        cmp #'p'
+        bne @use
+        iny
+        lda (ptr),y
+        bne @use
+        lda argc
+        cmp #3
+        bcc @use
+        jsr getproxy
+        bcc @prox
+        jsr eprint
+        lda #1
+        jmp SYS_EXIT
+@prox:  lda #2
+        jsr argn
+        sta ptr
+        stx ptr+1
+        ldy #0
 @cp:    lda (ptr),y
         sta url,y
         beq @cpd
@@ -169,10 +208,18 @@ start:  lda #$ff
         bcs @nt
         lda #1
 @nt:    sta inter
+.ifdef UCI
+        lda TTY_ON          ; the Ultimate's command interface, found at boot
+        and #TTY_UCI
+        bne @modem
+        lda #<s_ucioff
+        ldx #>s_ucioff
+.else
         bit TTY_ON          ; a modem line only (bit 6 -> V)
         bvs @modem
         lda #<s_nomodem
         ldx #>s_nomodem
+.endif
         jsr eprint
         lda #1
         jmp SYS_EXIT
@@ -192,6 +239,7 @@ start:  lda #$ff
 @b1:    sta bfd
         lda #0              ; record 0: the home page
         jsr bput
+.ifndef UCI
         setr0 s_dev
         lda #O_RDWR | O_NONBLOCK
         jsr SYS_OPEN
@@ -206,9 +254,82 @@ start:  lda #$ff
         jsr perr
         jmp quit1
 @ok:    jsr drain
+.endif
         tsx                 ; load and the commands come back to here
         stx savesp
         jmp load
+
+; getproxy: /etc/proxy -> phost/phlen. It is host:port up to the first
+; space or the end of the line; the port must be there, a scheme or a path
+; must not. C set: A/X = the message
+getproxy: setr0 s_proxy
+        lda #O_RDONLY
+        jsr SYS_OPEN
+        bcc @o
+        lda #<s_nopfile
+        ldx #>s_nopfile
+        sec
+        rts
+@o:     pha
+        setr0 phost
+        lda #MAXHOST+1      ; (one more: too long shows)
+        sta r1
+        lda #0
+        sta r1+1
+        pla
+        pha
+        jsr SYS_READ
+        pla
+        php
+        pha
+        lda r1
+        sta tmp
+        pla
+        jsr SYS_CLOSE
+        plp
+        bcs @bad
+        ldx #0
+        stx tmp2            ; where the port starts (0: no : yet)
+@l:     cpx tmp
+        beq @end
+        lda phost,x
+        cmp #' '+1
+        bcc @end
+        cmp #'/'
+        beq @bad
+        cmp #'"'
+        beq @bad
+        cmp #':'
+        beq @col
+        ldy tmp2
+        beq @n
+        cmp #'0'            ; the port: digits
+        bcc @bad
+        cmp #'9'+1
+        bcs @bad
+@n:     inx
+        cpx #MAXHOST+1
+        bcc @l
+@bad:   lda #<s_badproxy
+        ldx #>s_badproxy
+        sec
+        rts
+@col:   lda tmp2
+        bne @bad
+        cpx #0
+        beq @bad
+        inx
+        stx tmp2
+        bne @l
+@end:   lda tmp2
+        beq @bad
+        cpx tmp2
+        beq @bad            ; nothing after the :
+        cpx #MAXHOST+1
+        bcs @bad
+        stx phlen
+        clc
+        rts
 
 ; abort: leave whatever is going on (a page, a prompt) and load url
 abort:  ldx savesp
@@ -470,10 +591,124 @@ lower:  cmp #'A'
 @r:     rts
 
 ; ---------------------------------------------------------------------
+.ifdef UCI
+; dial: the host (bhost, or the proxy in phost) and its port (its own after
+; a ':', else 80) -> uci_open. C clear: connected. C set: A/X = the
+; message. No https without -p: no Ultimate firmware does TLS
+dial:   ldx #0
+        ldy phlen
+        beq @site
+@pp:    lda phost,x         ; the proxy: host:port (getproxy checked it)
+        sta cmd,x
+        inx
+        dey
+        bne @pp
+        beq @split
+@site:  lda bsec
+        beq @sh
+        lda #<s_notls
+        ldx #>s_notls
+        sec
+        rts
+@sh:    ldy hlen
+@hp:    lda bhost,x
+        sta cmd,x
+        inx
+        dey
+        bne @hp
+@split: lda #0
+        sta cmd,x
+        sta uport+1
+        lda #80
+        sta uport
+        ldx #0
+@f:     lda cmd,x           ; a ':': the port follows
+        beq @open
+        cmp #':'
+        beq @port
+        inx
+        bne @f
+@port:  lda #0
+        sta cmd,x           ; the host ends there
+        sta uport
+@d:     inx
+        lda cmd,x
+        beq @open
+        sec
+        sbc #'0'
+        cmp #10
+        bcc @dg
+        lda #<s_badurl
+        ldx #>s_badurl
+        sec
+        rts
+@dg:    pha                 ; uport * 10 + the digit
+        asl uport
+        rol uport+1
+        lda uport
+        sta tmp
+        lda uport+1
+        sta tmp2
+        asl uport
+        rol uport+1
+        asl uport
+        rol uport+1
+        clc
+        lda uport
+        adc tmp
+        sta uport
+        lda uport+1
+        adc tmp2
+        sta uport+1
+        pla
+        clc
+        adc uport
+        sta uport
+        bcc @d
+        inc uport+1
+        jmp @d
+@open:  setr0 cmd
+        lda uport
+        ldx uport+1
+        jsr uci_open
+        bcs @no
+        rts
+@no:    ldy phlen
+        beq @why
+        lda #<s_noproxy
+        ldx #>s_noproxy
+        sec
+        rts
+@why:   jsr uci_err         ; "lmb: <why>"
+        sta ptr
+        stx ptr+1
+        ldx #0
+@e1:    lda s_pre,x
+        beq @e2
+        sta ebuf,x
+        inx
+        bne @e1
+@e2:    ldy #0
+@e3:    lda (ptr),y
+        beq @e4
+        sta ebuf,x
+        inx
+        iny
+        bne @e3
+@e4:    lda #10
+        sta ebuf,x
+        lda #0
+        sta ebuf+1,x
+        lda #<ebuf
+        ldx #>ebuf
+        sec
+        rts
+
+.else
 ; dial: ATDT"<host>:80" CR (ATDS, :443 for https; no port added when the
 ; address has one) and wait for CONNECT. C clear: connected. C set:
 ; A/X = the message. cmask is the carrier bit from here on (DCD until
-; CONNECT says otherwise)
+; CONNECT says otherwise). With -p: the proxy, as it is in phost, no TLS
 dial:   lda TTY_ST          ; the lines with no call
         sta cidle
         lda #DCD_MASK
@@ -483,12 +718,37 @@ dial:   lda TTY_ST          ; the lines with no call
         sta cmd,y
         dey
         bpl @pf
+        ldx #5
+        lda TTY_ON          ; a WiFi SIXFOUR (UP9600) or an Ultimate's
+        and #PLAIN          ; modem: no quotes, no TLS
+        sta six
+        beq @zi
+        dex                 ; (over the quote)
+        lda phlen
+        bne @hp
+        lda bsec
+        beq @hh
+        lda #<s_notls
+        ldx #>s_notls
+        sec
+        rts
+@zi:    lda phlen
+        bne @hp
         lda bsec
         beq @hh
         lda #'S'
         sta cmd+3
-@hh:    ldx #5
-        ldy #0
+        bne @hh
+@hp:    ldy #0
+@pc:    lda phost,y
+        sta cmd,x
+        inx
+        iny
+        cpy phlen
+        bne @pc
+        sty tmp             ; (it has its port)
+        jmp @suf
+@hh:    ldy #0
         sty tmp
 @cp:    lda bhost,y
         cmp #':'
@@ -499,7 +759,14 @@ dial:   lda TTY_ST          ; the lines with no call
         iny
         cpy hlen
         bne @cp
-        ldy #s_q - s_80
+@suf:   lda six
+        beq @zs
+        ldy #s_80c - s_80
+        lda tmp
+        bne @sf
+        ldy #s_80n - s_80
+        bne @sf
+@zs:    ldy #s_q - s_80
         lda tmp
         bne @sf
         ldy #0
@@ -578,7 +845,11 @@ dial:   lda TTY_ST          ; the lines with no call
         jmp @rd
 @bad:   lda #<s_nocon
         ldx #>s_nocon
-        sec
+        ldy phlen
+        beq @b1
+        lda #<s_noproxy
+        ldx #>s_noproxy
+@b1:    sec
         rts
 @conn:  jsr cdetect
         clc
@@ -598,12 +869,31 @@ cdetect: lda TTY_ST
 @s:     stx cmask
         rts
 
-; request: GET <path> HTTP/1.0, Host, User-Agent, Connection: close
+.endif
+
+; request: GET <path> HTTP/1.0, Host, User-Agent, Connection: close. A
+; proxy gets the scheme and the host before the path
 request: lda #<s_get
         ldy #>s_get
         ldx #4
         jsr putp
-        lda #<bpath
+        lda phlen
+        beq @path
+        lda #<s_http        ; (s_css follows it)
+        ldy #>s_http
+        ldx bsec
+        bne @tls
+        ldx #7
+        bne @sch
+@tls:   lda #<s_https
+        ldy #>s_https
+        ldx #8
+@sch:   jsr putp
+        lda #<bhost
+        ldy #>bhost
+        ldx hlen
+        jsr putp
+@path:  lda #<bpath
         ldy #>bpath
         ldx plen
         jsr putp
@@ -620,6 +910,45 @@ request: lda #<s_get
         ldx #s_end_n
         jmp putp
 
+.ifdef UCI
+; receive: the answer, byte by byte through http, until the server closes
+; the connection, or silence. C set: timed out, A/X = the message
+receive: settmo IDLE_TICKS
+@rd:    setr0 ubuf
+        lda #UBUF
+        sta r1
+        lda #0
+        sta r1+1
+        jsr uci_read
+        bcs @end            ; closed: the end of the page
+        cmp #0
+        bne @got
+        jsr tick
+        bcs @idle
+        jsr nap
+        jmp @rd
+@got:   sta tot
+        settmo IDLE_TICKS
+        lda #0
+        sta ri
+@p:     ldy ri
+        lda ubuf,y
+        jsr http
+        inc ri
+        lda ri
+        cmp tot
+        bne @p
+        jmp @rd
+@end:   jsr hangif
+        clc
+        rts
+@idle:  jsr hangif
+        lda #<s_notime
+        ldx #>s_notime
+        sec
+        rts
+
+.else
 ; receive: the answer, byte by byte through feed, until NO CARRIER, the
 ; end of the line or silence. C set: timed out, A/X = the message
 receive: lda #0
@@ -663,6 +992,8 @@ receive: lda #0
         ldx #>s_notime
         sec
         rts
+
+.endif
 
 ; feed: A = a byte from the line. The bytes that may be the start of
 ; "NO CARRIER" are held back (m of them) until it is known that they are
@@ -776,6 +1107,9 @@ http:   ldx hstate
 redirect: ldx locl
         lda #0
         sta hbuf,x
+.ifdef UCI
+        jsr hangif          ; this answer is over: close it
+.else
         sta wm
         ldy ri              ; the rest of this chunk may already hold
 @rest:  iny                 ; the end of the call: look at it first
@@ -794,6 +1128,7 @@ redirect: ldx locl
 @gone:  lda #0
         sta conn
         jsr quiet           ; discard the trailing modem result
+.endif
 @next:  inc hops
         lda hops
         cmp #4
@@ -2610,6 +2945,7 @@ prline: pha
 ; ---------------------------------------------------------------------
 ; the line (as in fetch)
 
+.ifndef UCI
 ; rdat: read what waits on the line, at most BUFSZ bytes, into ibuf.
 ; C clear: A = the count (0: nothing more, ever); C set: A = the error
 rdat:   setr0 ibuf
@@ -2629,6 +2965,8 @@ drain:  jsr rdat
         cmp #0
         bne drain
 @r:     rts
+
+.endif
 
 ; nap: STEP jiffies
 nap:    lda #STEP
@@ -2653,9 +2991,23 @@ putp:   sta r0
         stx r1
         lda #0
         sta r1+1
+.ifdef UCI
+        jmp uci_write
+.else
         lda fd
         jmp SYS_WRITE
+.endif
 
+.ifdef UCI
+; hangif: if connected, close the connection (it gives UCI back)
+hangif: lda conn
+        beq @r
+        lda #0
+        sta conn
+        jmp uci_close
+@r:     rts
+
+.else
 ; hangif: if connected, end the call. The server may have hung up while
 ; RTS held the line (lmb waiting at a prompt): the rest of the page, the
 ; carrier going (cmask) and NO CARRIER are still held (VICE handles IP232
@@ -2783,6 +3135,8 @@ guard:  lda #GUARD
         ldx #0
         jmp SYS_SLEEP
 
+.endif
+
 ; ---------------------------------------------------------------------
 .segment "RODATA"
 s_dev:  .byte "/dev/ttyS0", 0
@@ -2799,9 +3153,13 @@ s_end_n = * - s_end
 s_dial: .byte "ATDT", $22
 s_80:   .byte ":80", $22, 13
 s_443:  .byte ":443", $22, 13
+s_80n:  .byte ":80"
+s_80c:  .byte 13
 s_q:    .byte $22, 13
 s_http: .byte "http"
 s_css:  .byte "://"
+s_https: .byte "https://"
+s_proxy: .byte "/etc/proxy", 0
 s_loc:  .byte "location:"
 s_image: .byte "[IMAGE]"
 s_esc:  .byte "+++"
@@ -2814,10 +3172,20 @@ s_bq:   .byte "#, url, Back, Quit", 0
 s_ret:  .byte ", <RETURN>", 0
 s_refs: .byte "References:", 10, 0
 s_help: .byte "# url B)ack H)ome L)ist T)op Q)uit", 10, 0
-s_usage: .byte "usage: lmb [http[s]://]<address>[/page]", 10, 0
+s_usage: .byte "usage: lmb [-p] [http[s]://]host[/page]", 10, 0
 s_nomodem: .byte "lmb: no modem on /dev/ttyS0", 10, 0
 s_line: .byte "lmb: the line failed", 10, 0
+.ifdef UCI
+s_notls: .byte "lmb: no https over UCI (use -p)", 10, 0
+s_ucioff: .byte "lmb: UCI disabled: turn on the Ultimate's command interface", 10, 0
+s_pre:  .byte "lmb: ", 0
+.else
+s_notls: .byte "lmb: https needs a TLS modem (or -p)", 10, 0
+.endif
 s_nocon: .byte "lmb: connection failed", 10, 0
+s_nopfile: .byte "lmb: no proxy: set it in /etc/proxy", 10, 0
+s_badproxy: .byte "lmb: bad address in /etc/proxy", 10, 0
+s_noproxy: .byte "lmb: the proxy doesn't answer", 10, 0
 s_notime: .byte "lmb: timed out", 10, 0
 s_badurl: .byte "lmb: bad address", 10, 0
 s_redir: .byte "lmb: too many redirects", 10, 0
@@ -2860,8 +3228,14 @@ url:    .res MAXURL+1   ; the page being shown
 hbuf:   .res MAXURL+2   ; an href
 bhost:  .res MAXHOST
 bpath:  .res MAXURL+1
+phost:  .res MAXHOST+1  ; the proxy, host:port
 ibuf:   .res BUFSZ
 cmd:    .res MAXHOST+11
+.ifdef UCI
+ubuf:   .res UBUF
+uport:  .res 2
+ebuf:   .res 40         ; "lmb: <why>"
+.endif
 lbuf:   .res LW+2       ; the line being filled
 wbuf:   .res LW         ; the word being filled
 tbuf:   .res 40         ; the title
@@ -2890,8 +3264,10 @@ loaded: .res 1          ; a page was shown
 savesp: .res 1
 xcode:  .res 1
 hops:   .res 1          ; redirects followed
+six:    .res 1          ; not 0: a WiFi SIXFOUR or an Ultimate
 bsec:   .res 1          ; the page: https
 hlen:   .res 1
+phlen:  .res 1          ; 0: no proxy
 plen:   .res 1
 ssec:   .res 1          ; scheme's answer
 btop:   .res 1

@@ -99,6 +99,10 @@ s_mount: .byte "no breadbin disk", 10    ; (two lines: 40 columns)
         .byte "put breadbin.d64 on drive 8", 0
 s_tty:  .byte "serial: on, /dev/ttyS0 9600 8n1", 10, 0
 s_ttygeo: .byte "serial: off (georam is at $de00)", 10, 0
+.ifdef U64
+s_ucion:  .byte "uci: enabled", 10, 0
+s_ucioff: .byte "uci: disabled (command interface off)", 10, 0
+.endif
 
 .segment "RODATA"
 s_init: .byte "/bin/init", 0
@@ -218,6 +222,9 @@ kmain:
         cli
         jsr blk_init
         jsr tty_init        ; a SwiftLink? (after blk_init: not with GeoRAM)
+.ifdef U64
+        jsr uci_probe       ; the Ultimate's command interface: tty_on bit 2
+.endif
         lda #<s_mem
         ldx #>s_mem
         jsr con_puts_ax
@@ -259,12 +266,28 @@ kmain:
         lda #<s_ttygeo
         ldx #>s_ttygeo
         jsr con_puts_ax
-@fs:    jsr fs_mount
+@fs:
+.ifdef U64
+        ldx #>s_ucion
+        lda tty_on
+        and #$04
+        bne @uci
+        lda #<s_ucioff
+        ldx #>s_ucioff
+        bne @ucip
+@uci:   lda #<s_ucion
+@ucip:  jsr con_puts_ax
+.endif
+        jsr fs_mount
         bcc @ok
         lda #<s_mount
         ldx #>s_mount
         jmp panic
 @ok:    jmp boot_run
+
+.ifdef U64
+.include "uci_probe.inc"  ; uci_probe: boot code (INIT)
+.endif
 
 ; boot_run: start /bin/init and the scheduler. Loading init takes pool
 ; pages, which may be the ones the boot code ran from.
@@ -284,14 +307,19 @@ boot_run:
 ; running is killed at once, even one hung with interrupts off; otherwise
 ; (kernel, IRQ handler, idle) the next IRQ sends SIGKILL to the foreground
 ; job. The KERNAL's NMI entry saves no registers.
+.ifdef UP9600
+.export nmi_handler
+.endif
 nmi_handler:
         pha
         txa
         pha
         jsr tty_nmihook     ; the serial card interrupts here too (tty.s)
-        lda #$7f            ; CIA 2 NMIs off, and acknowledged
-        sta $dd0d
+.ifndef UP9600              ; (UP9600: up_nmi has read $DD0D; reading it again
+        lda #$7f            ; could lose the receiver's next flag)
+        sta $dd0d           ; CIA 2 NMIs off, and acknowledged
         lda $dd0d
+.endif
         lda in_kernel
         ora in_irq
         bne @later
