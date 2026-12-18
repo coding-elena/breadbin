@@ -101,7 +101,7 @@
 ; failure, shown as the reason. From then on it is screen's terminal, with
 ; PETSCII as well (below), and these differences: CTRL-A k and CTRL-A h close the call (and quit); the call
 ; ending (the carrier, or NO CARRIER at the start of a line) prints
-; "Connection closed by foreign host." and quits.
+; "Connection closed by foreign host." and quits, after 2 s (farend).
 ;
 ; PETSCII (telnet -p, CTRL-A p):
 ;
@@ -208,6 +208,7 @@ VIC_D018 = $D018        ; bit 1: lowercase charset
 VIC_BORDER = $D020
 VIC_BG  = $D021
 BUFSZ   = 64
+ENDWAIT = 2*60          ; jiffies (2 s) the screen stays when the far end hangs up
 .ifdef TELNET
 PLAIN   = $18           ; tty_on: a WiFi SIXFOUR or an Ultimate's modem
 DIALTMO = 3600          ; jiffies to wait for the modem's word (60 s)
@@ -502,11 +503,7 @@ start:
 .ifdef TELNET
         lda online          ; the call has ended
         bne @on
-        lda #<s_closed
-        sta byemsg
-        lda #>s_closed
-        sta byemsg+1
-        jmp quit
+        jmp farend
 @on:
 .endif
         lda KBNDX          ; a key waiting?
@@ -532,11 +529,7 @@ start:
         bne @main
         jsr SYS_YIELD       ; nothing to do: let others run
         jmp @main
-@gone:  lda #<s_closed
-        sta byemsg
-        lda #>s_closed
-        sta byemsg+1
-        jmp quit
+@gone:  jmp farend
 @n:     sta r1
 .else
         lda fd              ; all the line has, without waiting
@@ -559,6 +552,19 @@ start:
         ldx #0
         jsr feedbuf
         jmp @main
+
+.ifdef TELNET
+; farend: the far end has ended the call: its last words stay for ENDWAIT,
+; as quit clears the screen
+farend: lda #<s_closed
+        sta byemsg
+        lda #>s_closed
+        sta byemsg+1
+        lda #<ENDWAIT
+        ldx #>ENDWAIT
+        jsr SYS_SLEEP
+        jmp quit
+.endif
 
 ; feedbuf: ibuf from X to n -> the screen
 feedbuf:

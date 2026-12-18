@@ -7,7 +7,7 @@
 ;               UE_BUSY (another process has it), UE_OFF (UCI disabled),
 ;               UE_IO
 ;   uci_read    r0 = buffer, r1 = room -> carry clear: A/X = bytes (0:
-;               none yet; at most 894 a call); carry set: the far end has
+;               none yet; at most 893 a call); carry set: the far end has
 ;               closed (or the connection is gone)
 ;   uci_write   r0 = data, r1 = length -> carry clear: A/X = bytes sent (at
 ;               most 892 a call); carry set: A = EPIPE
@@ -47,7 +47,7 @@ UCI_STAT = $DF1F
 OPENTMO  = 30*60        ; jiffies: DNS and connect
 WRTMO    = 30*60        ; a write the far end doesn't take
 TMO      = 60           ; anything else
-RDMAX    = 894          ; one answer block (896) less the count
+RDMAX    = 893          ; one answer block (895: the firmware leaves a byte free) less the count
 WRMAX    = 892          ; the command buffer (895) less $03 $11 <s>
 
 .segment "BSS"

@@ -556,6 +556,9 @@ class Program:
         def putc(c):
             self.out += bytes([c.a])
 
+        def eputc(c):
+            self.err += bytes([c.a])
+
         def newline(c):
             self.out += b"\n"
 
@@ -565,7 +568,7 @@ class Program:
                  sys["SYS_ISATTY"]: isatty, sys["SYS_OPEN"]: fopen, sys["SYS_READ"]: fread,
                  sys["SYS_WRITE"]: fwrite, sys["SYS_SEEK"]: fseek, sys["SYS_CLOSE"]: fclose,
                  sys["SYS_UNLINK"]: unlink, sys["SYS_DECSTR"]: decstr, sys["SYS_STRLEN"]: strlen,
-                 sys["SYS_PUTC"]: putc, sys["SYS_NEWLINE"]: newline,
+                 sys["SYS_PUTC"]: putc, sys["SYS_EPUTC"]: eputc, sys["SYS_NEWLINE"]: newline,
                  0xffe4: getin, 0xfff0: ok, 0xffd2: ok}
         self.cpu = CPU(ult, traps)
         self.cpu.m[ORG:ORG + len(code)] = code
@@ -1014,7 +1017,7 @@ class UciNet(unittest.TestCase):
         self.assertEqual(self.write(bytes(range(256)) * 4), (False, 892))
         fail, got = self.read(2000)
         self.assertEqual((fail, got), (False, (bytes(range(256)) * 4)[:892]))
-        self.assertEqual(self.ult.log[-1], b"\x03\x10\x03" + bytes([894 & 255, 894 >> 8]))
+        self.assertEqual(self.ult.log[-1], b"\x03\x10\x03" + bytes([893 & 255, 893 >> 8]))
 
     def test_errors(self):
         for host, port, err in (("nowhere.test", 23, 1), ("echo.test", 24, 1), ("closed.test", 23, 2)):

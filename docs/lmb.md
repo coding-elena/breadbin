@@ -215,7 +215,7 @@ The `[Lynx]` matters: sites made for old computers look for a known old browser.
 
 **Redirects.** A 3xx answer with a `Location` is followed, http to https too, up to 3 times. The server has already hung up, so lmb sends no `+++ATH` (the modem, back in command mode, would take it as a command): it drops whatever still arrives until the line has been silent for a second, then dials the new address.
 
-**Timeouts.** About 60 s to connect, and 30 s of silence after the last data ends the page (`lmb: timed out`; what came is still shown).
+**Timeouts.** About 60 s to connect, 90 s for the server to start its answer (an archive can be slow), and then 30 s of silence after the last data ends the page (`lmb: timed out`, under what came).
 
 | Limit | Value |
 |---|---|
@@ -234,12 +234,12 @@ lmb is a normal relocatable Breadbin program. The loader gives it a run of 256-b
 
 | Part | Bytes | What |
 |---|---|---|
-| CODE | 5842 | the program |
-| RODATA | 920 | messages, the request, the tag table (185 bytes), entities, attribute names |
-| BSS | 1504 | buffers and state, below |
-| **Total in RAM** | **8266** | **33 pages**, about a quarter of the 31 KB program pool |
-| Zero page | 4 | `ptr`, `sptr` (besides the system's own, such as `r0` and `r1`) |
-| `/bin/lmb` on disk | 8733 | the CX file: the program and its relocation data |
+| CODE | 5471 | the program |
+| RODATA | 857 | messages, the request, the tag table (185 bytes), entities, attribute names |
+| BSS | 1424 | buffers and state, below |
+| **Total in RAM** | **7752** | **31 pages**, about a quarter of the 31 KB program pool |
+| Zero page | 13 | `ptr`, `sptr` and the nine most used state bytes (besides the system's own, such as `r0` and `r1`) |
+| `/bin/lmb` on disk | 7985 | the CX file: the program and its relocation data |
 
 The BSS, largest first:
 
@@ -249,18 +249,17 @@ The BSS, largest first:
 | `url` | 200 | the address of the page being shown |
 | `bpath` | 200 | the page's path, to resolve relative links against |
 | `ilo`, `ihi` | 99 + 99 | where each link starts in the link file |
-| `cbuf` | 80 | the line typed at the prompt |
-| `cmd` | 71 | the dial command |
+| `cbuf` (`cmd`) | 80 | the line typed at the prompt, then the dial command |
 | `ibuf` | 64 | bytes just read from the line |
 | `fbuf` | 64 | the action of the open form |
 | `phost` | 61 | the proxy, with `-p` |
 | `bhost` | 60 | the page's host |
-| `obuf` | 48 | a prompt or a list line |
+| `obuf` | 48 | a list line |
 | `lbuf`, `wbuf` | 41 + 39 | the line and the word being filled |
 | `tbuf` | 40 | the title |
 | `n_lnk`, `n_bak` | 16 + 16 | the names of the two temp files |
 | `key`, `aname`, `vbuf` | 10 + 7 + 8 | a tag or entity name, an attribute name, a method or type value |
-| the rest | about 75 | one-byte state: renderer, HTTP, paging, links, timeouts |
+| the rest | about 70 | one-byte state: renderer, HTTP, paging, links, timeouts |
 
 The page itself is never stored: each byte goes through the renderer as it arrives. What would not fit in RAM goes to two files in `/tmp` (fast with an REU or GeoRAM, on the boot disk without), both removed when lmb exits:
 

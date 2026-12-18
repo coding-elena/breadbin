@@ -82,10 +82,10 @@ At boot tcpser answers the `AT` with `OK`, so Breadbin marks the line as a modem
 [wifitcpser](https://github.com/coding-elena/wifitcpser) emulates a Hayes-compatible WiFi modem, including outgoing TCP calls and a simulated WiFi network. It listens on `127.0.0.1:25232` by default, the address and port used by `make run-tty`. Start it before VICE, in its checkout directory:
 
 ```
-python3 wifitcpser.py -s 9600 --ssid HOME
+python3 wifitcpser.py -s 9600 --ssid free
 ```
 
-`-s 9600` sets the modem's output pacing to Breadbin's line speed. `--ssid HOME` starts with simulated WiFi connected; omit it to start disconnected. The included `wifi_list.txt` defines the simulated networks, and joining one does not configure or connect a real WiFi device.
+`-s 9600` sets the modem's output pacing to Breadbin's line speed. `--ssid free` starts with simulated WiFi connected; omit it to start disconnected. The included `wifi_list.txt` defines the simulated networks, and joining one does not configure or connect a real WiFi device.
 
 In another terminal, from the Breadbin checkout, run:
 
@@ -157,7 +157,7 @@ C-a: k)close c)clear C-a)C-a
 ```
 
 - It needs a modem line. It sends `ATDT"host:port"` (no quotes on a WiFi SIXFOUR or an Ultimate's modem) and waits up to a minute. A modem that answers `NO ANSWER`, `BUSY`, `NO CARRIER` or `ERROR` gives `telnet: Unable to connect: NO ANSWER` (exit code 1).
-- From then on it is a terminal as `screen` is, with the same ANSI display and keys, and more. **CTRL-A k** (or **h**) hangs up and quits with `Connection closed.`: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up), about 2.5 s. When the far end hangs up, `telnet` says `Connection closed by foreign host.` and quits: it follows the call as `screen` does: the carrier, and the modem's `NO CARRIER` at the start of a line. Unix's escape key, CTRL-], can't be typed on a C64 (its code is cursor right), so the escape is CTRL-A, as in `screen`.
+- From then on it is a terminal as `screen` is, with the same ANSI display and keys, and more. **CTRL-A k** (or **h**) hangs up and quits with `Connection closed.`: a second of silence, `+++`, another second, then `ATH` (the Hayes escape and hang-up), about 2.5 s. When the far end hangs up, `telnet` leaves the screen as it is for 2 s, then clears it, says `Connection closed by foreign host.` and quits: it follows the call as `screen` does: the carrier, and the modem's `NO CARRIER` at the start of a line. Unix's escape key, CTRL-], can't be typed on a C64 (its code is cursor right), so the escape is CTRL-A, as in `screen`.
 - **CTRL-A p** changes between PETSCII and ANSI, the display and the keys, on a clear screen that shows the new mode's name. **CTRL-A c** clears as in `screen` (in PETSCII: the default colour, reverse off).
 - **PETSCII** (`-p`, for C64 BBSes): what arrives goes to the C64's own CHROUT (colours, reverse, cursor codes, clear, INST/DEL; quote and insert mode are switched off after every byte, as C64 terminal programs do, so a control code always acts; `$93` clears the screen without CHROUT, about five times faster, because BBS pictures start with several clears and at 9600 baud the KERNAL's slow ones made the terminal fall behind and lose bytes), and the keys go out as a C64 sends them: letters in PETSCII case, RETURN `$0D`, INST/DEL `$14`, cursor keys `$91` `$11` `$1D` `$9D`, SHIFT CLR/HOME `$93`, F1-F8 `$85`-`$8C`, graphics and colour keys too. The case can change: the BBS may send `$0E`/`$8E` (lower and upper case), and SHIFT+C= switches it. `$08`/`$09` (lock and unlock) are ignored. `ESC [` from the line switches the display to ANSI; the keys stay PETSCII.
 - The far end can switch the display between ANSI and PETSCII, either way, by sending CTRL-A (`$01`) then `p`: colours and modes go back to their defaults. Going to PETSCII clears the screen; going to ANSI keeps the text on it. A CTRL-A followed by anything else is passed on as usual.
@@ -238,7 +238,7 @@ ttyS0 9600 modem
 
 **Calling out:** `telnet bbs.example.org 6400` (or `telnet -p` for PETSCII), which dials without quotes on this card. `fetch` and `lmb` dial by themselves, but the card has no TLS: `https://` addresses need a modem that does, or `lmb -p` and a [proxy](lmb.md#through-a-proxy).
 
-**In VICE:** start `python3 wifitcpser.py --profile sixfour -s 9600 --ssid HOME` and then `make run-up9600`. `--listen 6400` is its port for calls: `telnet 127.0.0.1 6400`.
+**In VICE:** start `python3 wifitcpser.py --profile sixfour -s 9600 --ssid free` and then `make run-up9600`. `--listen 6400` is its port for calls: `telnet 127.0.0.1 6400`.
 
 **Telnet callers.** When a call comes in, `mgetty` tells the caller's telnet client that Breadbin echoes and wants each key at once (`IAC WILL ECHO`, `IAC WILL SGA`), and the kernel drops what the client answers. So each key shows once, a password shows as `*`, and cursor up recalls a command. A caller whose program isn't a telnet client sees six odd characters before `login:`. This needs the card's `ATNET0`, which `mgetty` sets; `telnet` answers a host's options itself; to dial a telnet host by hand in `screen` instead, type `ATNET1` first (it lasts until `mgetty` sets the card up again).
 
@@ -252,7 +252,7 @@ On a real card, a login from a remote telnet client has been tried (2026-12-16).
 
 **What changes:**
 
-- `telnet bbs.example.org 6400` (or `host:port`, or `@id` from the phonebook) connects at once: no dialing, no `CONNECT`, and CTRL-A k closes the connection. When the far end closes it, telnet says `Connection closed by foreign host.` Errors are the Ultimate's: `unknown host`, `connection refused`, `timed out`.
+- `telnet bbs.example.org 6400` (or `host:port`, or `@id` from the phonebook) connects at once: no dialing, no `CONNECT`, and CTRL-A k closes the connection. When the far end closes it, telnet waits 2 s, then says `Connection closed by foreign host.` Errors are the Ultimate's: `unknown host`, `connection refused`, `timed out`.
 - `fetch` and `lmb` read a page until the server closes the connection. A port of its own works (`lmb example.com:8080/page`).
 - No https: no Ultimate firmware does TLS. `fetch https://...` says `fetch: no https over UCI`; `lmb -p` and a [proxy](lmb.md#through-a-proxy) can still get https pages.
 - `ipaddr` asks only the Ultimate, never a modem.

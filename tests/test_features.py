@@ -2635,6 +2635,42 @@ class LmbPaging(LmbBase, unittest.TestCase):
 
 
 @MODEM_NET
+class LmbTimeout(LmbBase, unittest.TestCase):
+    """A server that goes silent: about 90 s for the answer to start, 30 s
+    once it has; the message stays on the screen, under what came."""
+
+    def silent(self, name, answer, low, high):
+        v, peer = self.boot(name, reu=True)
+        peer.answers = {DIAL: b"CONNECT 9600\r\n", b"+++ATH\r": b"\r\nOK\r\nATH\r\r\nOK\r\n"}
+        if answer:
+            peer.answers[lmb_request(b"/")] = answer
+        m = peer.mark()
+        v.type("clear\n")
+        v.type("lmb example.com\n")
+        peer.wait_for("Connection: close\r\n\r\n", since=m)
+        clock = lambda: int.from_bytes(bytes(v.mem(0xa0, 0xa2)), "big") / 60
+        t = clock()
+        peer.wait_for("+++", since=m, timeout=120)
+        self.assertTrue(low < clock() - t < high, clock() - t)
+        v.wait_for("[End] #, url, Back, Quit:", timeout=60)
+        self.assertIn("lmb: timed out", v.screen())
+        return v
+
+    def test_no_answer(self):
+        v = self.silent("lmbtmo1", None, 85, 130)
+        self.assertEqual(v.screen_lines()[0], "example.com/")
+        v.type("q\n")
+        v.wait_for(" $")
+
+    def test_half_a_page(self):
+        page = http_answer(b"<title>Half</title>Some words")[:-len(b"\r\nNO CARRIER\r\n")]
+        v = self.silent("lmbtmo2", page, 20, 60)
+        self.assertEqual(v.screen_lines()[0], "Half")
+        s = v.screen()
+        self.assertLess(s.index("Some words"), s.index("lmb: timed out"))
+
+
+@MODEM_NET
 class LmbHangup(LmbBase, unittest.TestCase):
     """The server hangs up while lmb waits at the prompt mid-page: the rest
     of the page and the modem's NO CARRIER are held by RTS. Following a link
